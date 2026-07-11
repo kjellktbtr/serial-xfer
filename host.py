@@ -603,15 +603,20 @@ class Link:
         print(f"\n Directory of {dir_path or '.'}\n")
         nfiles = nbytes = 0
         subdirs: list[str] = []
-        for name, attr, size, _mtime in self.list_dir(spec):
+        def _fmt_date(mtime: float | None) -> str:
+            if mtime is None:
+                return ""
+            return datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+
+        for name, attr, size, mtime in self.list_dir(spec):
             if name in (".", ".."):
                 continue
             if attr & 0x10:
-                print(f"{name:<13}<DIR>")
+                print(f"{name:<22}{'<DIR>':>10} {_fmt_date(mtime)}")
                 join = "" if dir_path.endswith(("\\", ":")) else "\\"
                 subdirs.append(f"{dir_path}{join}{name}")
             else:
-                print(f"{name:<13}{size:>10}")
+                print(f"{name:<22}{size:>10} {_fmt_date(mtime)}")
                 nfiles += 1
                 nbytes += size
         print(f"   {nfiles} file(s)  {nbytes} bytes  {len(subdirs)} dir(s)")
@@ -941,6 +946,7 @@ def _cli(argv: list[str]) -> int:
     else:
         ap.error("one of --port / --socket / --tcp is required")
     link = Link(transport)
+    link.query_version()  # detect v1 date/time support (old agents -> v0)
     report = TransferReport()
     if args.cmd == "upload":
         taken: set[str] = set()

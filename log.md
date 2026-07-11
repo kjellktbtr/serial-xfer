@@ -104,3 +104,12 @@ bare-metal 16-bit real-mode assembly programming.
   to `docs/wiki/index.md` (it was never indexed).
 - Flagged (not fixed) two pre-existing dangling references in the older
   `msdos-*.md` pages from a prior project incarnation — see `docs/improvements.md`.
+
+## 2026-07-11 14:20 — host.py CLI now performs the T_VERSION handshake
+
+`_cli` never called `link.query_version()` (only mountfs.py/mountgui.py did),
+so every CLI command parsed T_ENTRY packets with the v0 layout regardless of
+the agent's version. Against a v1 agent whose FAT timestamps are zero (e.g.
+the HarvaC port), `dir` names were parsed from the zeroed time/date words and
+came back blank. One line added after `Link(transport)`: the handshake maps
+old agents' empty ACK to v0, so behaviour with legacy agents is unchanged.
