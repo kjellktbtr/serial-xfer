@@ -27,3 +27,4 @@ Append-only.  One line per operation.  Format: `YYYY-MM-DD — <verb> <page>: <b
 2026-07-01 — ingest docs/raw/1/: create sources/programming-8086-8088.md (Sybex book chapter map, OCR quality caveat)
 2026-07-01 — ingest docs/raw/1/: create sources/osdev-articles.md (traceability index for 5 absorbed OSDev/Wikipedia articles)
 2026-07-01 — update x86-real-mode.md: fixed stale sources: (docs/raw/1/ paths), repaired dangling [[sources/nasmdoc]]/[[sources/bios-and-boot]]/[[sources/msdos-int21]] links, removed pyc/OpenWatcom references (not applicable to this project), added to index.md (was orphaned)
+2026-09-19 — update host-tool.md: note print_dir shows mtime per entry (v1); CLI now calls query_version() at session start

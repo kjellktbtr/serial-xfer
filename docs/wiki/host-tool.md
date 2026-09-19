@@ -11,7 +11,7 @@ related:
   - "[[protocol-versioning]]"
   - "[[mountgui]]"
 created: 2026-07-01
-updated: 2026-07-01
+updated: 2026-09-19
 confidence: high
 ---
 
@@ -78,6 +78,8 @@ The main session object. Constructor takes `port` (str) and `baud` (int), opens 
 ### CLI entry point
 
 `main()` parses args (`--port`, `--baud`, subcommands: `put`, `get`, `dir`, `mount`, `rm`, `mkdir`, `rmdir`, `mv`, `raw`). Always calls `link.query_version()` after opening the link.
+
+`print_dir` (the `dir` subcommand) prints name, size (or `<DIR>`), and — when the agent supplies dates (v1) — the entry's modification date/time per line.
 
 ## Link observer hook
 

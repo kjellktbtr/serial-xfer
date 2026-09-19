@@ -113,3 +113,13 @@ the agent's version. Against a v1 agent whose FAT timestamps are zero (e.g.
 the HarvaC port), `dir` names were parsed from the zeroed time/date words and
 came back blank. One line added after `Link(transport)`: the handshake maps
 old agents' empty ACK to v0, so behaviour with legacy agents is unchanged.
+
+## 2026-09-19 12:06 — Show mtime in `dir` output; CLI queries agent version at session start
+
+- `host.py` `print_dir`: directory listings now show the modification
+  date/time of each entry (files and directories) when the agent provides it
+  (v1); column widths widened to fit.
+- `_cli`: calls `link.query_version()` after opening the link, so the CLI
+  negotiates the protocol version at session start (previously only the test
+  harness did this via `_boot`).
+- `.gitignore`: ignore local test artifacts (`floppy.img`, `tmp/`).
