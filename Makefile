@@ -1,7 +1,7 @@
 # serial-xfer — build the DOS agents and run the test suites.
 # SPDX-License-Identifier: GPL-2.0-only
 
-.PHONY: all test lint format clean xc test-xc e2e
+.PHONY: all test lint format clean xc test-xc e2e winx
 
 WATCOM  ?= /opt/watcom
 WCBIN   := $(WATCOM)/binl
@@ -15,6 +15,18 @@ all: XFER.COM
 # Assemble the ~2.6 KB DOS agent (flat binary, no linker needed).
 XFER.COM: xfercom.asm
 	nasm -f bin $< -o $@
+
+# Build the Windows 3.0 (Win16) agent.
+#
+# It is a Windows application, not a DOS one: small model, 286 instructions and
+# the Win16 API, linked against windows.lib.  It speaks the same protocol as
+# XC.COM but is scheduled by Windows, so it keeps answering while other Windows
+# programs run -- which the DOS agent cannot do.
+winx: WINX.EXE
+
+WINX.EXE: winx.c
+	$(WCL) -bt=windows -l=windows -ml -2 -zq -w=3 \
+	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE winx.c
 
 # Build the C agent (Open Watcom, tiny model, 8086 code).
 xc: XC.COM
@@ -42,4 +54,4 @@ format:
 	ruff format .
 
 clean:
-	rm -f XFER.COM XC.COM *.o
+	rm -f XFER.COM XC.COM WINX.EXE *.o
