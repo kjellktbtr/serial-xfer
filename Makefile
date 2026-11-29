@@ -24,9 +24,9 @@ XFER.COM: xfercom.asm
 # programs run -- which the DOS agent cannot do.
 winx: WINX.EXE
 
-WINX.EXE: winx.c
+WINX.EXE: winx.c pbpack.c pbpack.h
 	$(WCL) -bt=windows -l=windows -ml -2 -zq -w=3 \
-	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE winx.c
+	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE winx.c pbpack.c
 
 # Build the C agent (Open Watcom, tiny model, 8086 code).
 xc: XC.COM

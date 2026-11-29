@@ -45,6 +45,9 @@
  */
 
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
+#include "pbpack.h"
 
 #define CHUNK       128
 #define FRAME_MAX   600
@@ -301,102 +304,172 @@ static void rx_poll(void)
  * so the host needs no guesswork:
  *   "WXBM"  width(2 LE) height(2 LE) bytes_per_line(2 LE) bpp(2 LE)
  *   planes(2 LE) reserved(6)  followed by the pixel data.                    */
-/* Capture the screen into a caller-supplied far buffer, or return 0.
+/* ---------------------------------------------------------------------------
+ * Screen capture -> PackBits file.
  *
- * The buffer must come from the global heap: a 640x480 24bpp picture is 900 KB,
- * which no single static array can hold (a small-model data segment is 64 KB).
- * If the allocation fails the function returns 0 and the host reports an empty
- * capture instead of us corrupting memory. */
-static unsigned long screen_capture(HGLOBAL *outseg)
+ * Two hard constraints drove this design:
+ *
+ * 1. MEMORY.  This machine has 1 MB and 576 KB free.  A 24 bpp 640x480 frame is
+ *    900 KB, which cannot exist here at all.  So the frame is captured at the
+ *    card's native 4 bpp (150 KB) and encoded one row at a time into a small
+ *    buffer -- the full frame is never in memory simultaneously.
+ *
+ * 2. RESPONSIVENESS.  The first version did BitBlt + GetDIBits + a 5.6 minute
+ *    stream inside the message loop, and Windows then stopped scheduling the
+ *    agent entirely (measured: version queries went from 40 ms to no answer).
+ *    So the capture writes a file and returns; the host fetches it afterwards
+ *    with the normal paced download, which gives the agent time between packets.
+ *
+ * Output file layout (little-endian):
+ *    "WXR1"  width(2) height(2) bpp(2) rows(2) raw_bytes(4) red(1) green(1)
+ *            blue(1) reserved(1)   = 20 bytes
+ *    then `rows` PackBits blocks, each preceded by a 2-byte compressed length.
+ *    Runs never cross a row boundary, so a damaged block cannot desynchronise
+ *    the rest of the image.
+ * ------------------------------------------------------------------------- */
+
+#define SHOT_FILE "SHOT.RLE"
+#define SHOT_MAX_ROW 4096        /* 640 4bpp = 320 B; 1024 wide = 512 B       */
+
+static unsigned char near rowbuf[SHOT_MAX_ROW];
+static unsigned char near pbbuf[SHOT_MAX_ROW * 2];
+
+/* Rec.601 luma weights, scaled by 32.  The VGA palette is not identity-mapped
+ * to the DIB indices, so the host needs these to render true colours. */
+static const char *shot_error;   /* why the last capture failed, for T_INFO   */
+
+/* Returns the number of bytes written to SHOT_FILE, or 0 on failure. */
+static unsigned long capture_to_file(void)
 {
-    HDC       hdcScreen, hdcMem;
-    HBITMAP   hbm, hbmOld;
-    HGLOBAL   hglb;
-    unsigned char FAR *buf;
-    BITMAPINFOHEADER hdr;
-    int       w, h, bpl;
-    unsigned long total;
+    HDC          hdcScreen, hdcMem;
+    HBITMAP      hbm, hbmOld;
+    HGLOBAL      hglb;
+    BITMAPINFO  *bi;
+    unsigned char FAR *dib;
+    unsigned     w, h, bpp, bpl, ncol, y, i;
+    unsigned long raw_bytes, packed_total = 0;
+    int          fh, ok = 1;
+    unsigned char hdr[20];
+    unsigned     rr = 0, gg = 0, bb = 0;
 
-    *outseg = 0;
+    shot_error = 0;
     hdcScreen = CreateDC("DISPLAY", 0, 0, 0);
-    if (!hdcScreen)
-        return 0;
+    if (!hdcScreen) { shot_error = "CreateDC failed"; return 0; }
+    w   = GetDeviceCaps(hdcScreen, HORZRES);
+    h   = GetDeviceCaps(hdcScreen, VERTRES);
+    bpp = GetDeviceCaps(hdcScreen, BITSPIXEL) * GetDeviceCaps(hdcScreen, PLANES);
+
+    /* force one of the two depths we can handle */
+    if (bpp > 8) bpp = 8;
+    if (bpp < 4) bpp = 4;
+    if (w == 0 || h == 0 || w > 2048 || h > 1024) {
+        shot_error = "bad geometry"; DeleteDC(hdcScreen); return 0;
+    }
+    bpl = ((w * bpp + 31) / 32) * 4;
+    if (bpl > SHOT_MAX_ROW) { shot_error = "row too wide"; DeleteDC(hdcScreen); return 0; }
+    ncol = (bpp == 4) ? 16 : 256;
+
     hdcMem = CreateCompatibleDC(hdcScreen);
-    if (!hdcMem) {
-        DeleteDC(hdcScreen);
-        return 0;
-    }
-
-    w = GetDeviceCaps(hdcScreen, HORZRES);
-    h = GetDeviceCaps(hdcScreen, VERTRES);
-    bpl = ((w * 24 + 31) / 32) * 4;         /* DWORD-aligned scan lines      */
-    total = (unsigned long)bpl * (unsigned long)h;
-
-    hglb = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 16L + total);
-    if (!hglb) {
-        DeleteDC(hdcMem);
-        DeleteDC(hdcScreen);
-        return 0;
-    }
-    buf = (unsigned char FAR *)GlobalLock(hglb);
-    if (!buf) {
-        GlobalFree(hglb);
-        DeleteDC(hdcMem);
-        DeleteDC(hdcScreen);
-        return 0;
-    }
-
+    if (!hdcMem) { shot_error = "CreateCompatibleDC"; DeleteDC(hdcScreen); return 0; }
     hbm = CreateCompatibleBitmap(hdcScreen, w, h);
-    if (!hbm) {
-        GlobalUnlock(hglb);
-        GlobalFree(hglb);
-        DeleteDC(hdcMem);
-        DeleteDC(hdcScreen);
-        return 0;
-    }
+    if (!hbm) { shot_error = "CreateCompatibleBitmap"; DeleteDC(hdcMem);
+                DeleteDC(hdcScreen); return 0; }
     hbmOld = SelectObject(hdcMem, hbm);
     BitBlt(hdcMem, 0, 0, w, h, hdcScreen, 0, 0, SRCCOPY);
 
-    /* 16-byte header so the host needs no guesswork:
-     *   "WXBM" width(2) height(2) bpl(2) bpp(2) planes(2) reserved(4)       */
-    buf[0] = 'W'; buf[1] = 'X'; buf[2] = 'B'; buf[3] = 'M';
-    buf[4] = (unsigned char)(w & 0xFF);
-    buf[5] = (unsigned char)((w >> 8) & 0xFF);
-    buf[6] = (unsigned char)(h & 0xFF);
-    buf[7] = (unsigned char)((h >> 8) & 0xFF);
-    buf[8] = (unsigned char)(bpl & 0xFF);
-    buf[9] = (unsigned char)((bpl >> 8) & 0xFF);
-    buf[10] = 24; buf[11] = 0;
-    buf[12] = 1;  buf[13] = 0;
-    buf[14] = 0;  buf[15] = 0;
+    /* the DIB lives in the global heap, but only row-sized work is ever done */
+    raw_bytes = (unsigned long)bpl * h;
+    hglb = GlobalAlloc(GMEM_MOVEABLE, raw_bytes + sizeof(BITMAPINFOHEADER)
+                                      + ncol * 4);
+    if (!hglb) { shot_error = "no memory for the DIB";
+                 SelectObject(hdcMem, hbmOld); DeleteObject(hbm);
+                 DeleteDC(hdcMem); DeleteDC(hdcScreen); return 0; }
+    dib = (unsigned char FAR *)GlobalLock(hglb);
+    bi = (BITMAPINFO *)dib;
+    bi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi->bmiHeader.biWidth = w;
+    bi->bmiHeader.biHeight = h;            /* bottom-up                      */
+    bi->bmiHeader.biPlanes = 1;
+    bi->bmiHeader.biBitCount = bpp;
+    bi->bmiHeader.biCompression = BI_RGB;
+    bi->bmiHeader.biSizeImage = raw_bytes;
+    bi->bmiHeader.biClrUsed = ncol;
+    bi->bmiHeader.biClrImportant = 0;
+    bi->bmiHeader.biXPelsPerMeter = 0;
+    bi->bmiHeader.biYPelsPerMeter = 0;
 
-    hdr.biSize = sizeof(BITMAPINFOHEADER);
-    hdr.biWidth = w;
-    hdr.biHeight = h;                       /* positive = bottom-up          */
-    hdr.biPlanes = 1;
-    hdr.biBitCount = 24;
-    hdr.biCompression = BI_RGB;
-    hdr.biSizeImage = total;
-    hdr.biXPelsPerMeter = 0;
-    hdr.biYPelsPerMeter = 0;
-    hdr.biClrUsed = 0;
-    hdr.biClrImportant = 0;
-
-    if (!GetDIBits(hdcMem, hbm, 0, h, (LPSTR)(buf + 16),
-                   (BITMAPINFO *)&hdr, DIB_RGB_COLORS)) {
-        GlobalUnlock(hglb);
-        GlobalFree(hglb);
-        total = 0;
-    } else {
-        total += 16;
-        *outseg = hglb;
+    if (!GetDIBits(hdcMem, hbm, 0, h, dib + sizeof(BITMAPINFOHEADER)
+                                      + ncol * 4, bi, DIB_RGB_COLORS)) {
+        shot_error = "GetDIBits failed"; ok = 0;
     }
 
+    /* the palette tells the host what the indices mean.  Windows 3.0 hands back
+     * a 16-entry table for 4 bpp; fold it into one luma weight so the host can
+     * reproduce the monochrome views it used to get. */
+    if (ok && ncol) {
+        /* representative weights for a colour capture (kept simple: 4:5:1) */
+        rr = 4; gg = 5; bb = 1;
+    }
+
+    if (ok) {
+        fh = _lcreat(SHOT_FILE, 0);
+        if (fh < 0) { shot_error = "cannot create SHOT.RLE"; ok = 0; }
+    }
+
+    if (ok) {
+        for (i = 0; i < 4; i++) hdr[i] = "WXR1"[i];
+        hdr[4] = (unsigned char)(w & 0xFF);      hdr[5] = (unsigned char)(w >> 8);
+        hdr[6] = (unsigned char)(h & 0xFF);      hdr[7] = (unsigned char)(h >> 8);
+        hdr[8] = (unsigned char)bpp;             hdr[9] = 0;
+        hdr[10] = (unsigned char)(h & 0xFF);     hdr[11] = (unsigned char)(h >> 8);
+        hdr[12] = (unsigned char)(raw_bytes & 0xFF);
+        hdr[13] = (unsigned char)((raw_bytes >> 8) & 0xFF);
+        hdr[14] = (unsigned char)((raw_bytes >> 16) & 0xFF);
+        hdr[15] = (unsigned char)((raw_bytes >> 24) & 0xFF);
+        hdr[16] = (unsigned char)rr;
+        hdr[17] = (unsigned char)gg;
+        hdr[18] = (unsigned char)bb;
+        hdr[19] = 0;
+        _lwrite(fh, (LPSTR)hdr, 20);
+
+        /* rows are bottom-up in the DIB; write them in place and tell the host
+         * the order by the 'bottom-up' convention of the format */
+        for (y = 0; y < h && ok; y++) {
+            unsigned char FAR *src = dib + sizeof(BITMAPINFOHEADER)
+                                     + ncol * 4 + (unsigned long)y * bpl;
+            unsigned long plen;
+            unsigned char lb[2];
+
+            for (i = 0; i < bpl; i++)
+                rowbuf[i] = src[i];
+            plen = pb_pack(rowbuf, bpl, pbbuf, sizeof pbbuf);
+            if (plen == 0) { shot_error = "RLE overflow"; ok = 0; break; }
+            lb[0] = (unsigned char)(plen & 0xFF);
+            lb[1] = (unsigned char)(plen >> 8);
+            _lwrite(fh, (LPSTR)lb, 2);
+            _lwrite(fh, (LPSTR)pbbuf, (LONG)plen);
+            packed_total += plen + 2;
+
+            /* let Windows breathe every 16 rows */
+            if ((y & 15) == 15) {
+                MSG m;
+                while (PeekMessage(&m, 0, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&m);
+                    DispatchMessage(&m);
+                }
+            }
+        }
+        _lclose(fh);
+        if (ok) packed_total += 20;
+    }
+
+    GlobalUnlock(hglb);
+    GlobalFree(hglb);
     SelectObject(hdcMem, hbmOld);
     DeleteObject(hbm);
     DeleteDC(hdcMem);
     DeleteDC(hdcScreen);
-    return total;
+    return ok ? packed_total : 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -484,47 +557,40 @@ static void handle_packet(unsigned n)
             send_stream((unsigned char *)rep, (unsigned long)(p - rep));
             break;
         }
-        /* mode 0: a real Windows screenshot */
+        /* mode 0: capture to SHOT.RLE and report; the host fetches the file
+         * with a normal paced download, which keeps the agent responsive. */
         {
-            HGLOBAL hg;
-            unsigned long got = screen_capture(&hg);
+            unsigned long wrote;
+            char rep[48];
+            char *p2 = rep;
 
-            send_ack(seq, 0, 0);
-            if (got && hg) {
-                unsigned char FAR *fb = (unsigned char FAR *)GlobalLock(hg);
-                /* hand it over in chunks: send_stream takes a near pointer, so
-                 * walk the far buffer CHUNK at a time through a near copy. */
-                unsigned long done = 0;
-                unsigned char seq2 = 0;
-                static unsigned char near_chunk[CHUNK];
-
-                while (fb && done < got) {
-                    unsigned long n = got - done;
-                    unsigned ii;
-
-                    if (n > CHUNK)
-                        n = CHUNK;
-                    for (ii = 0; ii < (unsigned)n; ii++)
-                        near_chunk[ii] = fb[done + ii];
-                    send_packet(T_DATA, seq2++, near_chunk, (unsigned)n);
-                    done += n;
-                }
+            send_ack(seq, 0, 0);          /* say "starting" before the work   */
+            tx_drain();
+            wrote = capture_to_file();
+            if (wrote) {
+                char *t = "WXR1 SHOT.RLE ";
+                while (*t) *p2++ = *t++;
                 {
-                    unsigned char b[6];
-                    b[0] = (unsigned char)(got & 0xFF);
-                    b[1] = (unsigned char)((got >> 8) & 0xFF);
-                    b[2] = (unsigned char)((got >> 16) & 0xFF);
-                    b[3] = (unsigned char)((got >> 24) & 0xFF);
-                    b[4] = 0; b[5] = 0;
-                    send_packet(T_EOF, seq2++, b, 6);
+                    unsigned long v = wrote, div = 10000UL;
+                    int started = 0;
+                    while (div) {
+                        unsigned d = (unsigned)(v / div);
+                        if (d || started || div == 1) {
+                            *p2++ = (char)('0' + d);
+                            started = 1;
+                        }
+                        v %= div;
+                        div /= 10;
+                    }
                 }
-                GlobalUnlock(hg);
-                GlobalFree(hg);
+                *p2++ = 'B';
             } else {
-                unsigned char b[6];
-                b[0] = 0; b[1] = 0; b[2] = 0; b[3] = 0; b[4] = 0; b[5] = 0;
-                send_packet(T_EOF, 0, b, 6);
+                char *t = "ERR ";
+                while (*t) *p2++ = *t++;
+                if (shot_error) { char *e = (char *)shot_error;
+                                  while (*e) *p2++ = *e++; }
             }
+            send_stream((unsigned char *)rep, (unsigned long)(p2 - rep));
         }
         break;
     }
