@@ -10,6 +10,7 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include <i86.h>
+#include <conio.h>
 #include "xc.h"
 
 #define MAX_RETRY 10            /* give up on a dead host after this many    */
@@ -93,26 +94,46 @@ int cobs_encode(const unsigned char *in, int n, unsigned char *out)
     return wp;
 }
 
-/* Read one frame from the UART into pk[].  Returns the decoded length, or 0
- * when the frame was too long / empty. */
-int read_frame(void)
+/* Read one frame, giving up after `ticks` BIOS timer ticks of silence.  The
+ * BIOS counter at 0040:006C advances 18.2 times a second, which is the only
+ * clock available to a polled agent.  Used while waiting for an ACK: without
+ * this, a host that disappears mid-stream left the agent blocked in read_frame
+ * forever (the "agent stops answering" failure).  0 = wait forever. */
+static int read_frame_to(unsigned ticks)
 {
+    unsigned long start = *(unsigned long far *)MK_FP(0x40, 0x6C);
     int n = 0, c, len;
 
-
     for (;;) {
-        c = uart_getc();
-        if (c < 0)
-            return 0;
-        if (c == 0)
-            break;
-        if (n < FRAME_MAX)
-            rxf[n++] = (unsigned char)c;
+        if (g_quit)
+            return -1;
+        if (inp(v_base + 5) & 0x01) {
+            c = inp(v_base) & 0xFF;
+            if (c == 0)
+                break;
+            if (n < FRAME_MAX)
+                rxf[n++] = (unsigned char)c;
+            continue;
+        }
+        if (ticks && (unsigned long)(*(unsigned long far *)MK_FP(0x40, 0x6C) - start) >= ticks) {
+            if (n == 0)
+                return 0;               /* nothing arrived: treat as timeout  */
+            break;                      /* partial frame: decode what we have */
+        }
+        if (kbd_quit_pressed())
+            return -1;
     }
     if (n == 0)
         return 0;
     len = cobs_decode(rxf, n, pk);
     return (len > PKT_MAX) ? 0 : len;
+}
+
+/* Read one frame from the UART into pk[].  Returns the decoded length, or 0
+ * when the frame was too long / empty. */
+int read_frame(void)
+{
+    return read_frame_to(20);       /* ~1.1 s: long enough for any frame      */
 }
 
 /* Build a packet into tx[]; returns the frame length (delimiter included).
@@ -169,7 +190,9 @@ int send_packet_wait_far(unsigned char type, unsigned char seq,
 
     for (tries = 0; tries < MAX_RETRY; tries++) {
         transmit(len);
-        rlen = read_frame();
+        rlen = read_frame_to(4);    /* ~220 ms per attempt, ~2 s in total    */
+        if (rlen < 0)
+            return -1;              /* operator quit                         */
         if (rlen < 4)
             continue;
         if (pk[1] != seq)

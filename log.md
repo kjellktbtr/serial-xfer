@@ -150,3 +150,24 @@ Resident mode: implemented and measured, then **disabled** — the Watcom
 tiny-model `_interrupt` prologue loads DS with segment 0 for a `.COM`, so a
 timer hook written in C wedges the machine. `XC /R` now refuses with a pointer to
 `docs/wiki/xc-tsr.md`.
+
+## 2026-11-29 21:45 — Protocol v3: reboot on request, and no more wedging
+
+Protocol version 3 adds `T_REBOOT` (25): the host can reset the machine (warm or
+cold) after the agent has ACKed and flushed the transmitter, so a target stuck in
+something else can be brought back to its `AUTOEXEC.BAT`. Host side:
+`host.py reboot [--cold] [--no-wait]` plus `Link.reboot()` / `Link.wait_for_agent()`.
+
+Same release fixes two real failures found on the Pocket8086:
+
+- `read_frame_to()` gives every receive a ~220 ms deadline, so
+  `send_packet_wait_far()` exhausts `MAX_RETRY` and returns to idle instead of
+  blocking forever. Abandoning a stream from the host (closing the port, Ctrl-C)
+  used to wedge the agent in ACK-wait; verified on hardware that it now recovers
+  by itself in ~2 s.
+- The banner goes to the DOS screen (INT 29h) rather than out COM1, where the
+  operator could not see it and the host silently discarded it.
+
+Also: `pyproject.toml` gained the `screen = ["pillow"]` extra that README.md had
+been telling people to install since the first commit, and the test suites now
+assert "protocol v2 or newer" instead of hard-coding version 2.

@@ -11,7 +11,7 @@
 #define CHUNK       128         /* file/stream bytes per DATA packet           */
 #define FRAME_MAX   600         /* largest COBS frame we accept                */
 #define PKT_MAX     600         /* largest decoded packet                      */
-#define XC_VERSION  2           /* protocol version this agent reports         */
+#define XC_VERSION  3           /* protocol version: 3 adds T_REBOOT(25)       */
 
 /* --- packet types (1..16 are the frozen base + v1/v2 numbers from XFER.COM) */
 #define T_OPEN    1
@@ -37,6 +37,7 @@
 #define T_EOF     22
 #define T_TSR     23
 #define T_SECTOR  24
+#define T_REBOOT  25            /* v2.1: reset the machine (0 warm, 1 cold)   */
 
 #define T_ACK     0x10
 #define T_NAK     0x11
@@ -76,6 +77,7 @@ extern unsigned char v_seq;     /* last packet sequence number                 *
 extern unsigned char v_type;
 extern unsigned      v_dlen;
 extern int           g_resident;/* 1 when running from the resident hook       */
+extern unsigned char g_quit;    /* 1 when the operator pressed Q              */
 
 /* --- protocol (xc_proto.c) ---------------------------------------------- */
 unsigned      crc16(const unsigned char *d, unsigned n);
@@ -97,6 +99,8 @@ void uart_init(void);
 int  uart_getc(void);           /* -1 on operator abort (exits)                */
 void uart_putc(int c);
 void uart_puts(const char *s);
+void uart_flush(void);          /* wait until the TX shift register drains     */
+int  kbd_quit_pressed(void);    /* 1 when Q was pressed (and sets g_quit)      */
 
 /* --- screen / console (xc_video.c) -------------------------------------- */
 void con_puts(const char *s);
@@ -124,6 +128,7 @@ int  fs_rename(const char *oldname, const char *newname);
 int  fs_getftime(int h, unsigned *date, unsigned *time);
 int  fs_setftime(int h, unsigned date, unsigned time);
 void dos_reset_disk(void);
+void dos_reboot(unsigned mode);  /* never returns: 0 = warm, 1 = cold boot      */
 
 /* --- directory listing (xc_fs.c) ---------------------------------------- */
 void serve_list(const char *spec, unsigned char seq);

@@ -164,6 +164,7 @@ matrix:
 | 0 | any agent without `T_VERSION` | types 1–9 |
 | 1 | `XFER.COM` | types 10–15 (delete/rename/ranged I/O/raw print) + date/time |
 | 2 | `XC.COM` | types 17, 20–24 below (exec, screen, sector imaging, info, TSR) |
+| 3 | `XC.COM` (current) | `T_REBOOT` (25) |
 
 ### New packet types (frozen: 1–16 keep their meaning)
 
@@ -233,3 +234,37 @@ wedging the machine, and the agent tells the host to start it at the prompt.
 `xfercom.asm` remains the reference implementation for types 1–16;
 `xc.c`/`xc_*.c` is the second reference implementation and the only one with the
 v2 types.
+
+## Protocol v3 — reset on request
+
+One addition; every v2 type keeps its meaning. `XC.COM` reports **3**.
+
+### `T_REBOOT` (25)
+
+| Type | Name | # | Direction | DATA layout |
+|------|------|---|-----------|-------------|
+| REBOOT | reset the machine | 25 | host→agent | `mode`(1): 0 = warm, 1 = cold |
+
+The agent ACKs, drains the transmitter so the ACK has really left the UART, prints
+the request on the DOS screen and then resets (`INT 19h` for warm, a keyboard-
+controller reset for cold). Useful when the target has booted into something that
+does not run the agent: reset it and let `AUTOEXEC.BAT` bring the agent back up.
+
+The host should not wait for the ACK to be reliable — the machine may reset first.
+`Link.reboot(cold=False, wait=True)` tolerates a missing ACK and then polls
+`T_VERSION` until the agent answers again (`Link.wait_for_agent`).
+
+### Receive-side timeouts (v3 behaviour, not a wire change)
+
+From v3 the agent never blocks forever on the wire:
+
+- `read_frame_to(ticks)` gives up after roughly 220 ms of silence and returns
+  "nothing" (0 = timeout, -1 = operator pressed Q);
+- `send_packet_wait_far()` therefore retransmits up to `MAX_RETRY` (10) times and
+  then returns to idle, so a host that dies mid-stream costs the agent ~2 s
+  instead of wedging it;
+- the operator's **Q** key is still checked on every wait.
+
+That matters in practice: abandoning a stream (closing the host, Ctrl-C) used to
+leave the agent waiting for an ACK nobody would send, and the next session read
+garbage. With the timeout the agent recovers on its own.

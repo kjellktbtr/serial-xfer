@@ -56,6 +56,7 @@ T_SCREEN = 21  # screen/memory capture: mode a0 a1 a2 -> ACK, DATA*, T_EOF
 T_EOF = 22  # end of an agent->host stream: total(4 LE) status(2 LE)
 T_TSR = 23  # resident mode: action(1) -> ACK(status), DATA*, T_EOF
 T_SECTOR = 24  # raw sector read: drive flags first(4 LE) count -> ACK, stream
+T_REBOOT = 25  # reset the machine: mode(1) 0 = warm, 1 = cold (protocol 3)
 T_ACK, T_NAK = 0x10, 0x11
 
 EOF_TRUNC = 0x8000  # T_EOF status bit: output was truncated by the agent
@@ -551,6 +552,38 @@ class Link:
             out += data
         return bytes(out)
 
+    def reboot(self, cold: bool = False, wait: bool = True,
+               timeout: float = 90.0) -> bool:
+        """Reset the target.  Returns True when the agent answers again (it
+        re-runs its AUTOEXEC entry), False on timeout.  `wait=False` just sends
+        the request -- the usual case when the AUTOEXEC line starts the agent."""
+        self._need_v3("reboot")
+        try:
+            self.xact(T_REBOOT, bytes([1 if cold else 0]))
+        except OSError:
+            pass                      # the machine may reset before the ACK lands
+        if not wait:
+            return True
+        return self.wait_for_agent(timeout=timeout)
+
+    def _need_v3(self, what: str) -> None:
+        if self.proto_version < 3:
+            raise OSError(f"{what} needs agent protocol v3; this agent "
+                          f"reported v{self.proto_version}")
+
+    def wait_for_agent(self, timeout: float = 90.0, interval: float = 1.0) -> bool:
+        """Poll T_VERSION until the agent answers again (e.g. after a reboot).
+        Works for v1+ agents; v0 agents also answer, just with an empty ACK."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if self.query_version() >= 1:
+                    return True
+            except OSError:
+                pass
+            time.sleep(interval)
+        return False
+
     def tsr(self, action: int = 0) -> tuple[int, str]:
         """Resident-mode control: 0 = status, 1 = install, 2 = uninstall.
         Returns (status byte, description)."""
@@ -1028,7 +1061,8 @@ def _cli(argv: list[str]) -> int:
     pi = sub.add_parser("info", help="print the agent banner (XC.COM)")
     ps = sub.add_parser("screen", help="capture the target's screen or memory")
     ps.add_argument("output", nargs="?", help="output file (.png or .txt; default stdout)")
-    ps.add_argument("--mode", default="text", choices=["text", "memory", "report", "hex"])
+    ps.add_argument("--mode", default="text",
+                    choices=["text", "chars", "memory", "report", "hex"])
     ps.add_argument("--seg", default="B800", help="segment for --mode memory")
     ps.add_argument("--off", default="0", help="offset for --mode memory")
     ps.add_argument("--len", default="4000", help="length for --mode memory")
@@ -1041,6 +1075,12 @@ def _cli(argv: list[str]) -> int:
     pimg.add_argument("--sectors", type=int, default=2880,
                       help="number of 512-byte sectors (default 2880 = 1.44 MB)")
     pimg.add_argument("--first", type=int, default=0, help="first logical sector")
+    pr = sub.add_parser("reboot", help="reset the target (XC.COM, protocol v3)")
+    pr.add_argument("--cold", action="store_true", help="cold boot instead of warm")
+    pr.add_argument("--wait", action="store_true",
+                    help="wait until the agent answers again")
+    pr.add_argument("--timeout", type=float, default=90.0,
+                    help="how long --wait waits (default 90s)")
     pt = sub.add_parser("tsr", help="resident-mode control (XC.COM)")
     pt.add_argument("--status", action="store_true", help="report resident state")
     pt.add_argument("--install", action="store_true", help="install resident")
@@ -1119,6 +1159,11 @@ def _cli(argv: list[str]) -> int:
             raw, _ = link.screen(2)
             print(raw.decode("ascii", "replace"))
             return 0
+        elif args.mode == "chars":
+            # Characters only: one byte per cell, so half the bytes on the wire.
+            # Colour/attributes are dropped -- all that is needed to check text.
+            raw, _ = link.screen(4)
+            text = screenmod.chars_to_text(raw, args.cols, args.rows)
         else:
             raw, _ = link.screen(0)
             if args.mode == "hex":
@@ -1157,6 +1202,13 @@ def _cli(argv: list[str]) -> int:
         Path(args.output).write_bytes(bytes(out))
         print(f"\nwrote {args.output} ({len(out)} bytes)", file=sys.stderr)
         return 0
+    elif args.cmd == "reboot":
+        ok = link.reboot(cold=args.cold, wait=args.wait, timeout=args.timeout)
+        if args.wait:
+            print("agent is back" if ok else "agent did NOT come back", file=sys.stderr)
+        else:
+            print("reboot requested", file=sys.stderr)
+        return 0 if ok else 1
     elif args.cmd == "tsr":
         action = 1 if args.install else (2 if args.unload else 0)
         st, desc = link.tsr(action)

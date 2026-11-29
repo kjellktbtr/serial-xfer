@@ -35,3 +35,5 @@ Append-only.  One line per operation.  Format: `YYYY-MM-DD — <verb> <page>: <b
 2026-11-29 — create 8086-fidelity.md: map-based opcode check, emulator settings, what is/isn't proven
 2026-11-29 — create xc-tsr.md: resident mode decision — measured failure, verdict "not supported in v1", fix path
 2026-11-29 — update PROTOCOL.md (v2 types 17/20-24, EOF, notes), README.md (agents table, new commands), index.md
+2026-11-29 — update PROTOCOL.md: protocol v3 (T_REBOOT) + receive-timeout behaviour
+2026-11-29 — create xc-windows.md: XC.COM under Windows 3.0/3.1 — reasoning, table, what was not measured

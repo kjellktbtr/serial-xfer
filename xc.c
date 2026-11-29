@@ -122,6 +122,21 @@ void do_tsr(const unsigned char *data, unsigned n, unsigned char seq)
         send_eof((unsigned long)len, 0, &dseq);
 }
 
+/* --- T_REBOOT ------------------------------------------------------------ */
+/* Warm (0) or cold (1) reset on the host's request.  The ACK is sent, the
+ * transmitter is drained so it is really gone, and only then does the machine
+ * reset -- otherwise the host would see a timeout instead of a clean goodbye. */
+void do_reboot(const unsigned char *data, unsigned n, unsigned char seq)
+{
+    unsigned mode = (n >= 1) ? (data[0] & 1) : 0;
+
+    send_ack(seq, 0, 0);
+    uart_flush();
+    con_puts(mode ? "XC: cold reboot requested\r\n"
+                  : "XC: warm reboot requested\r\n");
+    dos_reboot(mode ? 0x0000 : 0x1234);
+}
+
 /* --- record table for T_OPEN / T_DATA / T_CLOSE ------------------------- */
 static rec_t *cur_rec(void)
 {
@@ -348,6 +363,9 @@ int handle_packet(void)
     case T_TSR:
         do_tsr(d, n, seq);
         break;
+    case T_REBOOT:
+        do_reboot(d, n, seq);
+        break;
     case T_QUIT: {
         int i;
 
@@ -375,7 +393,10 @@ void xc_banner(void)
     p = f_str(p, v_baudstr);
     p = f_str(p, " baud - press Q to quit\r\n");
     *p = 0;
-    uart_puts(banbuf);
+    /* The banner belongs on the DOS screen.  Sending it out COM1 looked like
+     * a hang: the operator saw nothing, because the host only ever reads
+     * frames and silently discards the stray bytes. */
+    con_puts(banbuf);
 }
 
 /* --- CLI ---------------------------------------------------------------- */
@@ -500,6 +521,8 @@ int main(void)
     for (;;) {
         int len = read_frame();
 
+        if (len < 0)                            /* Q pressed                  */
+            break;
         if (len < 4)
             continue;
         v_type = pk[0];
@@ -516,5 +539,13 @@ int main(void)
         if (handle_packet())
             break;
     }
+    {
+        int i;
+
+        for (i = 0; i < MAX_REC; i++)
+            if (recs[i].used)
+                rec_release(&recs[i]);
+    }
+    con_puts("XC: stopped\r\n");
     return 0;
 }

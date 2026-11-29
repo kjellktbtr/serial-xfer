@@ -170,6 +170,21 @@ int fs_rename(const char *oldname, const char *newname)
     return r.x.cflag ? -1 : 0;
 }
 
+/* Reset the machine.  The BIOS checks the word at 0040:0072 during POST:
+ * 0x1234 means "warm start" (Ctrl-Alt-Del), anything else is a cold start.
+ * Setting that word from C and then jumping to the reset vector is exactly what
+ * the ROM keyboard handler does.  Never returns. */
+/* Far jump to the reset vector.  Watcom's inline assembler rejects a numeric
+ * far target, so emit the opcode bytes: EA = JMP far, offset 0, segment FFFF. */
+void bios_reset(void);
+#pragma aux bios_reset = "db 0xea" "dw 0x0000" "dw 0xffff" modify [ax];
+
+void dos_reboot(unsigned mode)
+{
+    *(unsigned far *)MK_FP(0x40, 0x72) = (unsigned)mode;
+    bios_reset();
+}
+
 void dos_reset_disk(void)
 {
     union REGS r;

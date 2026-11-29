@@ -60,6 +60,16 @@ def to_text(raw: bytes, cols: int = 80, rows: int = 25) -> str:
     return "\n".join(lines)
 
 
+def chars_to_text(raw: bytes, cols: int = 80, rows: int = 25) -> str:
+    """Render a character-only capture (mode 4: one byte per cell, no
+    attributes).  Trailing blanks are trimmed, like a `dir` on the screen."""
+    lines = []
+    for r in range(rows):
+        row = raw[r * cols:(r + 1) * cols]
+        lines.append("".join(CP437[b] for b in row).rstrip())
+    return "\n".join(lines)
+
+
 def to_ansi(raw: bytes, cols: int = 80, rows: int = 25) -> str:
     """ANSI rendering: colours are approximated from the DOS attribute."""
     lines = []

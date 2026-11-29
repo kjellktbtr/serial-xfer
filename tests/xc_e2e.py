@@ -65,11 +65,11 @@ def main() -> int:
         link = xc.link
 
         print("== agent identity ==")
-        check("protocol version is 2", link.query_version() == 2,
+        check("agent speaks protocol v2 or newer", link.query_version() >= 2,
               f"got {link.proto_version}")
         banner = link.info()
-        check("info banner mentions XC and proto 2",
-              "XC" in banner and "proto 2" in banner, banner)
+        check("info banner mentions XC and a protocol version",
+              "XC" in banner and "proto " in banner, banner)
 
         print("== file transfer ==")
         rep = host.TransferReport()

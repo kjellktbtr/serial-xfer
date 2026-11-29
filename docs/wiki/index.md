@@ -34,6 +34,7 @@ Update this file whenever a wiki page is created or significantly changed.
 - [xc-exec.md](xc-exec.md) — `exec`: why a scratch file, dup2 on handle 1, exit codes, truncation
 - [screen-capture.md](screen-capture.md) — text-page/memory capture, BDA geometry, rendering
 - [disk-imaging.md](disk-imaging.md) — INT 25h contract, interrupt state, DOSBox-X FAT-bit quirk, speed
+- [xc-windows.md](xc-windows.md) — XC.COM under Windows 3.0/3.1: why a DOS box breaks exec/screen, the three fixes
 - [8086-fidelity.md](8086-fidelity.md) — what `cputype=8086_prefetch` and the map-based check really prove
 
 ### Decisions

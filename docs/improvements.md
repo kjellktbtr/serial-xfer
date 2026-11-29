@@ -14,3 +14,8 @@
  - [ ] Sector imaging is one sector per request (slow). Batching `count` > 1 in one `T_SECTOR` would cut the round-trip overhead substantially.
  - [ ] `XC.COM` is ~18 KB because of the Watcom runtime; a size pass (avoid `system()`/`printf` remnants, `-ox` instead of `-os`) may get it under 12 KB.
  - [ ] Windows/WinFsp mount is still untested on a real Windows machine (pre-existing).
+ - [x] Give the agent a receive deadline so an abandoned stream cannot wedge it (v3: `read_frame_to`).
+ - [x] `T_REBOOT` so a host can reset a target that booted into something else.
+ - [ ] `host.py reboot` should also verify the agent came back with the *expected* protocol version, not just "answered".
+ - [ ] Tests assert `>= 2`; once protocol 4 exists, make the suites take the expected version from `xc.h` so they cannot drift again.
+ - [ ] Survive Windows 3.0/3.1 Standard mode (needs INT 28h pumping while a DOS box runs; see docs/wiki/xc-windows.md).

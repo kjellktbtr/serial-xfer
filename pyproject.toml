@@ -18,6 +18,7 @@ dependencies = ["pyserial", "tqdm"]   # real serial ports + host progress bars
 
 [project.optional-dependencies]
 mount = ["fusepy"]                    # mountfs.py (needs libfuse on the host)
+screen = ["pillow"]                   # screen.py renders captures to PNG
 dev = ["unicorn", "ruff"]             # test_com.py runs the COM under Unicorn
 
 [tool.ruff]

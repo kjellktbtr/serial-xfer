@@ -20,20 +20,26 @@ unsigned char far *near_far(void *p)
     return MK_FP(s.ds, (unsigned)p);
 }
 
-/* Console output goes straight to the screen through INT 29h (the fast
- * console-output vector) instead of DOS handle 1: while `exec` has stdout
- * redirected to its scratch file, handle 1 would swallow these bytes. */
+/* Console output goes to the screen through the BIOS teletype write (INT 10h
+ * AH=0Eh).  INT 29h looked attractive (it is the "fast console" vector) but it
+ * does not honour CR/LF the way the DOS console does, so echoing captured
+ * command output with it left the screen progressively shifted and printed
+ * escape bytes such as "[2J" literally.  Teletype handles CR, LF, BS and BEL
+ * the same way the DOS console does, and it is unaffected by redirected
+ * handles -- which is exactly what `exec` needs. */
 void con_putc(int c)
 {
     union REGS r;
 
+    r.h.ah = 0x0E;
     r.h.al = (unsigned char)c;
-    r.h.ah = 0x29;
-    int86(0x29, &r, &r);
+    r.h.bh = 0;                          /* page 0 */
+    r.h.bl = 0x07;                       /* attribute for graphics modes */
+    int86(0x10, &r, &r);
 }
 
 /* Program output on DOS handle 1 (stdout), so "XC /S > STATUS.TXT" works.
- * con_putc()/INT 29h is the screen-only path used by the serial commands. */
+ * con_putc()/INT 10h AH=0Eh is the screen-only path used by the serial commands. */
 void out_putc(int c)
 {
     union REGS r;
@@ -145,7 +151,7 @@ void send_eof(unsigned long total, unsigned status, unsigned char *seqp)
 void do_screen(const unsigned char *data, unsigned n, unsigned char seq)
 {
     unsigned char mode;
-    unsigned a0, a1, a2, len;
+    unsigned a0, a1, a2, len = 0;
     unsigned char far *sp;
     unsigned off = 0, bytes = 0;
     unsigned char cols = 80, rows = 25, dseq = 0;
@@ -174,6 +180,31 @@ void do_screen(const unsigned char *data, unsigned n, unsigned char seq)
             len = 0x10000U - a1;
         if (send_stream((unsigned char far *)MK_FP(a0, a1), len, &dseq) == 0)
             send_eof(len, 0, &dseq);
+        return;
+    }
+    if (mode == 4) {
+        /* Characters only: one byte per cell (the even bytes of the page), so a
+         * "did the text land on screen" check costs half the transfer.
+         * NOTE: the payload lives in its own buffer -- op[] is the frame
+         * builder's workspace inside send_packet_wait(), and aliasing the two
+         * corrupts the packet. */
+        static unsigned char scr[CHUNK];
+        unsigned cells, i;
+
+        sp = screen_text_page(&off, &bytes, &cols, &rows);
+        cells = bytes / 2;
+        while (cells) {
+            unsigned chunk = (cells > (unsigned)CHUNK) ? (unsigned)CHUNK : cells;
+            unsigned char far *row = sp + off + ((bytes / 2 - cells) * 2);
+
+            for (i = 0; i < chunk; i++)
+                scr[i] = row[i * 2];
+            if (send_packet_wait(T_DATA, dseq++, scr, chunk) != 0)
+                return;
+            cells -= chunk;
+            len += chunk;
+        }
+        send_eof(len, 0, &dseq);
         return;
     }
     /* mode 2: geometry report as text, e.g. "mode 3 80x25" */

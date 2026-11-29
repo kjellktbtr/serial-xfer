@@ -83,7 +83,7 @@ def main() -> int:
               out.decode("latin1").strip()[:50])
 
         print("== the foreground agent is unaffected ==")
-        check("protocol version is still 2", link.query_version() == 2,
+        check("protocol version is still v2+", link.query_version() >= 2,
               f"v{link.proto_version}")
         banner = link.info()
         check("info reports a foreground agent", "rc=fg" in banner, banner)
@@ -104,7 +104,7 @@ def main() -> int:
         st, desc = link.tsr(2)
         check("tsr --unload on nothing resident is harmless",
               st == 1 or "not resident" in desc, f"st={st} {desc}")
-        check("still alive after the tsr verbs", link.query_version() == 2)
+        check("still alive after the tsr verbs", link.query_version() >= 2)
 
     shutil.rmtree(work, ignore_errors=True)
 
