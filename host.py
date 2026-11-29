@@ -49,7 +49,16 @@ T_MKDIR, T_LIST, T_ENTRY, T_MSG = 6, 7, 8, 9
 T_DEL, T_RMD, T_REN, T_PREAD, T_PWRITE = 10, 11, 12, 13, 14  # protocol v2
 T_RAW = 15  # print DATA verbatim on the target (host owns the line endings)
 T_VERSION = 16  # query agent protocol version; ACK payload = version byte (0=legacy)
+# protocol v2 (XC.COM only; see PROTOCOL.md)
+T_INFO = 17  # agent banner: DATA stream + T_EOF
+T_EXEC = 20  # run a command: cmdline NUL flags -> ACK, DATA*, T_EOF(total, exit)
+T_SCREEN = 21  # screen/memory capture: mode a0 a1 a2 -> ACK, DATA*, T_EOF
+T_EOF = 22  # end of an agent->host stream: total(4 LE) status(2 LE)
+T_TSR = 23  # resident mode: action(1) -> ACK(status), DATA*, T_EOF
+T_SECTOR = 24  # raw sector read: drive flags first(4 LE) count -> ACK, stream
 T_ACK, T_NAK = 0x10, 0x11
+
+EOF_TRUNC = 0x8000  # T_EOF status bit: output was truncated by the agent
 
 CHUNK = 128  # file bytes per DATA packet (also the v2 pread/pwrite span)
 
@@ -470,6 +479,85 @@ class Link:
 
     def create_empty(self, path: str) -> None:
         self.pwrite(path, 0, b"")
+
+    # --- protocol v2: streams terminated by T_EOF (XC.COM agent) ------------
+    def _need_v2(self, what: str) -> None:
+        if self.proto_version < 2:
+            raise OSError(f"{what} needs agent protocol v2 (XL.COM); "
+                          f"this agent reported v{self.proto_version}")
+
+    def read_stream(self) -> tuple[bytes, int]:
+        """Collect an agent->host stream: ACK every DATA until T_EOF arrives.
+        Returns (payload, status) where status is the T_EOF status word (the
+        child's exit code for exec, bit 15 = truncated)."""
+        out = bytearray()
+        while True:
+            resp = self._read_frame()
+            parsed = parse_packet(resp) if resp else None
+            if parsed is None:
+                raise OSError("timeout/garbage while reading an agent stream")
+            rtype, rseq, rdata = parsed
+            if rtype == T_DATA:
+                out += rdata
+                self.t.send(make_frame(T_ACK, rseq))
+            elif rtype == T_EOF:
+                total = int.from_bytes(rdata[0:4], "little") if len(rdata) >= 4 else 0
+                status = int.from_bytes(rdata[4:6], "little") if len(rdata) >= 6 else 0
+                self.t.send(make_frame(T_ACK, rseq))
+                if total != len(out):
+                    raise OSError(f"stream length mismatch: {len(out)} of {total} bytes")
+                return bytes(out), status
+            elif rtype == T_CLOSE:      # some agents terminate with CLOSE
+                self.t.send(make_frame(T_ACK, rseq))
+                return bytes(out), 0
+            else:
+                self.t.send(make_frame(T_ACK, rseq))
+
+    def info(self) -> str:
+        """Agent identity banner (build, port, baud, protocol, DOS version)."""
+        self._need_v2("info")
+        self.xact(T_INFO)
+        data, _ = self.read_stream()
+        return data.decode("ascii", "replace")
+
+    def exec(self, cmd: str, flags: int = 0) -> tuple[bytes, int]:
+        """Run `cmd` on the target. Returns (captured stdout, exit code)."""
+        self._need_v2("exec")
+        payload = cmd.encode("ascii", "replace")[:120] + b"\x00" + bytes([flags & 0xFF])
+        self.xact(T_EXEC, payload)
+        return self.read_stream()
+
+    def screen(self, mode: int = 0, arg0: int = 0, arg1: int = 0,
+               arg2: int = 0) -> tuple[bytes, int]:
+        """Capture the screen (mode 0), a memory range (mode 1) or the geometry
+        report (mode 2).  Returns (payload, status)."""
+        self._need_v2("screen")
+        req = bytes([mode & 0xFF]) + (arg0 & 0xFFFF).to_bytes(2, "little") \
+            + (arg1 & 0xFFFF).to_bytes(2, "little") + (arg2 & 0xFFFF).to_bytes(2, "little")
+        self.xact(T_SCREEN, req)
+        return self.read_stream()
+
+    def sector(self, drive: int, first: int, count: int = 1) -> bytes:
+        """Read `count` 512-byte sectors starting at logical sector `first`
+        (drive 0 = A:).  The agent returns one sector per request in v2.0."""
+        self._need_v2("sector imaging")
+        out = bytearray()
+        for i in range(count):
+            req = bytes([drive & 0xFF, 0]) + (first + i).to_bytes(4, "little") + b"\x01"
+            st = self.xact(T_SECTOR, req)
+            if st and st[0] != 0:
+                raise OSError(f"sector {first + i} read failed (DOS error {st[0]})")
+            data, _ = self.read_stream()
+            out += data
+        return bytes(out)
+
+    def tsr(self, action: int = 0) -> tuple[int, str]:
+        """Resident-mode control: 0 = status, 1 = install, 2 = uninstall.
+        Returns (status byte, description)."""
+        self._need_v2("resident mode")
+        st = self.xact(T_TSR, bytes([action & 0xFF]))
+        data, _ = self.read_stream()
+        return (st[0] if st else 0), data.decode("ascii", "replace")
 
     # single-attempt primitives (raise on any failure incl. whole-file CRC) ---
     def upload_file_once(
@@ -930,6 +1018,33 @@ def _cli(argv: list[str]) -> int:
         help="recurse into subdirectories (like dir /s)",
     )
     sub.add_parser("quit", help="tell the agent to exit")
+    # --- protocol v2 (XC.COM agent only) --------------------------------
+    pe = sub.add_parser("exec", help="run a command on the target (XC.COM)")
+    pe.add_argument("command", help='command line, e.g. "DIR" or "TYPE A:\\README.TXT"')
+    pe.add_argument("--capture", help="write the captured output to this file")
+    pe.add_argument("--echo", action="store_true", help="also show it on the DOS screen")
+    pe.add_argument("--timeout", type=float, default=120.0,
+                    help="give up after this many seconds (default 120)")
+    pi = sub.add_parser("info", help="print the agent banner (XC.COM)")
+    ps = sub.add_parser("screen", help="capture the target's screen or memory")
+    ps.add_argument("output", nargs="?", help="output file (.png or .txt; default stdout)")
+    ps.add_argument("--mode", default="text", choices=["text", "memory", "report", "hex"])
+    ps.add_argument("--seg", default="B800", help="segment for --mode memory")
+    ps.add_argument("--off", default="0", help="offset for --mode memory")
+    ps.add_argument("--len", default="4000", help="length for --mode memory")
+    ps.add_argument("--cols", type=int, default=80)
+    ps.add_argument("--rows", type=int, default=25)
+    ps.add_argument("--scale", type=int, default=2)
+    pimg = sub.add_parser("image", help="pull raw sectors to a disk image (XC.COM)")
+    pimg.add_argument("drive", help="DOS drive letter, e.g. A")
+    pimg.add_argument("output", help="image file to write")
+    pimg.add_argument("--sectors", type=int, default=2880,
+                      help="number of 512-byte sectors (default 2880 = 1.44 MB)")
+    pimg.add_argument("--first", type=int, default=0, help="first logical sector")
+    pt = sub.add_parser("tsr", help="resident-mode control (XC.COM)")
+    pt.add_argument("--status", action="store_true", help="report resident state")
+    pt.add_argument("--install", action="store_true", help="install resident")
+    pt.add_argument("--unload", action="store_true", help="unload resident")
     args = ap.parse_args(argv)
 
     if args.selftest or not args.cmd:
@@ -966,6 +1081,86 @@ def _cli(argv: list[str]) -> int:
         return 0
     elif args.cmd == "quit":
         link.quit()
+        return 0
+    elif args.cmd == "info":
+        print(link.info())
+        return 0
+    elif args.cmd == "exec":
+        import socket as _socket
+
+        if args.timeout:
+            with _socket.suppress(AttributeError):
+                pass
+        try:
+            out, status = link.exec(args.command, 1 if args.echo else 0)
+        except OSError as exc:
+            print(f"exec failed: {exc}", file=sys.stderr)
+            return 1
+        sys.stdout.buffer.write(out)
+        sys.stdout.flush()
+        if args.capture:
+            Path(args.capture).write_bytes(out)
+        print(f"\n[exit code {status & 0x7FFF}"
+              f"{', output truncated' if status & EOF_TRUNC else ''}]", file=sys.stderr)
+        return 0
+    elif args.cmd == "screen":
+        import screen as screenmod
+
+        if args.mode == "memory":
+            seg = int(str(args.seg), 16) if not str(args.seg).startswith("0x") \
+                else int(str(args.seg), 16)
+            off = int(str(args.off), 0) if not str(args.off).startswith("0x") \
+                else int(str(args.off), 16)
+            ln = int(str(args.len), 0) if not str(args.len).startswith("0x") \
+                else int(str(args.len), 16)
+            raw, _ = link.screen(1, seg, off, ln)
+            text = screenmod.hexdump(raw, base=off)
+        elif args.mode == "report":
+            raw, _ = link.screen(2)
+            print(raw.decode("ascii", "replace"))
+            return 0
+        else:
+            raw, _ = link.screen(0)
+            if args.mode == "hex":
+                text = screenmod.hexdump(raw)
+            else:
+                text = screenmod.to_text(raw, args.cols, args.rows)
+        if args.output and args.output.lower().endswith(".png"):
+            screenmod.to_png(raw, Path(args.output), args.cols, args.rows, args.scale)
+            print(f"wrote {args.output} ({len(raw)} bytes captured)", file=sys.stderr)
+            return 0
+        if args.output:
+            Path(args.output).write_text(text + "\n")
+            print(f"wrote {args.output}", file=sys.stderr)
+            return 0
+        print(text)
+        return 0
+    elif args.cmd == "image":
+        import time as _time
+
+        drive = (args.drive.upper()[:1] or "A")
+        idx = ord(drive) - ord("A")
+        out = bytearray()
+        t0 = _time.time()
+        try:
+            for i in range(args.sectors):
+                out += link.sector(idx, args.first + i, 1)
+                if (i + 1) % 16 == 0 or i + 1 == args.sectors:
+                    done = i + 1
+                    el = max(_time.time() - t0, 1e-6)
+                    eta = (args.sectors - done) * el / done
+                    print(f"\r{done}/{args.sectors} sectors  "
+                          f"{done * 512 / el / 1024:.2f} KB/s  ETA {fmt_dur(eta)}   ",
+                          end="", file=sys.stderr, flush=True)
+        except KeyboardInterrupt:
+            print("\ninterrupted", file=sys.stderr)
+        Path(args.output).write_bytes(bytes(out))
+        print(f"\nwrote {args.output} ({len(out)} bytes)", file=sys.stderr)
+        return 0
+    elif args.cmd == "tsr":
+        action = 1 if args.install else (2 if args.unload else 0)
+        st, desc = link.tsr(action)
+        print(f"status={st} {desc}")
         return 0
     text = report.render()
     print(text)

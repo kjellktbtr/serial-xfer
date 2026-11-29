@@ -9,6 +9,7 @@ Update this file whenever a wiki page is created or significantly changed.
 - [dos-agent.md](dos-agent.md) — `xfercom.asm` / `XFER.COM`: architecture, entry point, dispatch, key routines, BSS layout, cpu 8086 constraints
 - [host-tool.md](host-tool.md) — `host.py`: Link class, framing helpers, transfer jobs, CLI
 - [mount-fs.md](mount-fs.md) — `mountfs.py`: RemoteFS cache, FUSE binding, WinFsp compat
+- [xc-agent.md](xc-agent.md) — `XC.COM` (C agent, protocol v2): file map, far-pointer and ACK-pacing conventions
 
 ### Source summaries
 - [wire-protocol.md](wire-protocol.md) — Summary of `PROTOCOL.md`: all packet types, layouts, versioning, notable details
@@ -29,8 +30,15 @@ Update this file whenever a wiki page is created or significantly changed.
 - [dos-int21-api.md](dos-int21-api.md) — DOS INT 21h API grouped by category, cross-referenced to `xfercom.asm`'s actual calls
 - [debugging-dos-programs.md](debugging-dos-programs.md) — Debugging a DOS binary under qemu/bochs/DOSBox (⚠️ source paths are from a different project)
 
+### Concepts (v2)
+- [xc-exec.md](xc-exec.md) — `exec`: why a scratch file, dup2 on handle 1, exit codes, truncation
+- [screen-capture.md](screen-capture.md) — text-page/memory capture, BDA geometry, rendering
+- [disk-imaging.md](disk-imaging.md) — INT 25h contract, interrupt state, DOSBox-X FAT-bit quirk, speed
+- [8086-fidelity.md](8086-fidelity.md) — what `cputype=8086_prefetch` and the map-based check really prove
+
 ### Decisions
 - [protocol-versioning.md](protocol-versioning.md) — Why T_VERSION=16 handshake instead of a hard protocol break; design rationale
+- [xc-tsr.md](xc-tsr.md) — Resident mode: design, measured failure, verdict (not supported in v1), fix path
 
 ### GUI
 - [mountgui.md](mountgui.md) — `mountgui.py`: Tkinter mount control panel (LinkStatus, _MonitoredTransport, platform helpers, build_and_run)

@@ -1,0 +1,19 @@
+XC.COM resident-mode test — 2026-11-29 20:49
+residency is NOT supported in v1 (docs/wiki/xc-tsr.md); this run
+verifies the refusal path leaves the machine and agent healthy.
+
+PASS  XC /R wrote a refusal  (XC: resident mode is not supported in this build.)
+PASS  the refusal points at docs/wiki/xc-tsr.md  (XC: resident mode is not supported in this build.
+    run XC (foreground) from t)
+PASS  a command after the refusal still runs  (Volume in drive C has no label
+ Volume Serial Numb)
+PASS  protocol version is still 2  (v2)
+PASS  info reports a foreground agent  (XC 1.0 COM1 9600 baud proto 2 DOS 5.0 rc=fg)
+PASS  upload works  (1536 bytes)
+PASS  exec works
+PASS  tsr --status: not resident  (resident=0 (start with XC /R))
+PASS  tsr --install explains /R (and that it is unsupported)  (start XC /R from the DOS prompt to install)
+PASS  tsr --unload on nothing resident is harmless  (st=1 not resident or busy)
+PASS  still alive after the tsr verbs
+
+11 passed, 0 failed

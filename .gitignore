@@ -11,4 +11,9 @@ wheels/
 
 # Local test artifacts (DOS floppy image for QEMU/DOSBox runs, scratch files)
 floppy.img
+toolkit.img
 tmp/
+
+# Open Watcom build products (XC.COM itself is tracked, like XFER.COM)
+*.o
+*.map

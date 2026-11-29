@@ -1,0 +1,37 @@
+serial-xfer XC.COM e2e — 2026-11-29 20:49
+agent: /home/kjell/git/serial-xfer/XC.COM (18350 bytes)
+emulator: dosbox-x, cputype=8086_prefetch, COM1 nullmodem tcp
+
+PASS  protocol version is 2  (got 2)
+PASS  info banner mentions XC and proto 2  (XC 1.0 COM1 9600 baud proto 2 DOS 5.0 rc=fg)
+PASS  upload + whole-file CRC-32  (5000 of 5000 bytes)
+PASS  download round-trip is byte-identical  (crc 27163825 vs 27163825)
+PASS  dir lists uploaded files  (., .., SRC, A_README.TXT, BIN.DAT, README.TXT, XC.COM, XFER.COM)
+PASS  dir carries dates
+PASS  subdirectory listing  (., .., BIN.DAT)
+PASS  pwrite overwrites in place  (b'01234XYZ89')
+PASS  pread past EOF returns nothing
+PASS  create_empty makes a 0-byte file
+PASS  mkdir
+PASS  rename
+PASS  delete
+PASS  exec VER returns the DOS version  (DOSBox-X version 2026.10.01 (SDL1). Reported DOS version 5.0)
+PASS  exec DIR output  (718 bytes)
+PASS  exec ECHO exit code 0  (b'HI\n')
+PASS  exec of a missing command reports the shell error  (exit=0 out='Bad command or filename - "NOPE"')
+PASS  exec TYPE of a ~24 KB file  (24800 bytes captured)
+PASS  exec can write files on the target  (b'line 0000 of the big')
+PASS  no XC$$.TMP left behind
+PASS  screen capture is 4000 bytes  (4000 bytes)
+PASS  screen capture shows the echoed command output  (['SCREEN-CAPTURE-MARKER line 1', 'line 2', 'line 3'])
+PASS  screen rendered to PNG  (/home/kjell/git/serial-xfer/docs/outputs/xc-screen.png)
+PASS  memory dump reads the BIOS data area  (f803f802000000007803000000000000)
+PASS  geometry report  (m03 80x25)
+PASS  first 8 sectors match the floppy image  (4096 bytes)
+PASS  boot sector signature  (55aa)
+PASS  last sectors of the image match  (5120 bytes)
+PASS  tsr status reports not resident  (resident=0 (start with XC /R))
+PASS  agent explains that /R is needed at the prompt  (start XC /R from the DOS prompt to install)
+PASS  tsr status still reports not resident  (resident=0 (start with XC /R))
+
+31 passed, 0 failed

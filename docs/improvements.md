@@ -6,3 +6,11 @@
  - [ ] Set DOS date/time on files written through the mount (needs a set-by-name packet; `utimens` is currently a no-op for mount-written files).
  - [ ] The `test_size` limit in `test_com.py` was raised to 2800; document and enforce the intent that XFER.COM stays well below 3 KB.
  - [ ] `docs/wiki/msdos-bios-modules.md`, `msdos-commands.md`, `msdos-data-structures.md`, `msdos-device-drivers.md`, `msdos-fat16-format.md`, `msdos-kernel-modules.md`, and `msdos-v4-architecture.md` (from a prior project incarnation) are not listed in `docs/wiki/index.md` and are orphaned; `msdos-bios-modules.md` and `msdos-data-structures.md` also contain dangling `[[sources/bios-and-boot]]`/`sources/msdos-int21.md` links. Reconcile or remove — out of scope for the docs/raw/1/ ingest (2026-07-01).
+ - [x] Command execution on the target (`T_EXEC`), screen/memory capture (`T_SCREEN`), sector imaging (`T_SECTOR`), agent info (`T_INFO`) — the C agent `XC.COM`, protocol v2.
+ - [x] Document the protocol version matrix (v0/v1/v2) in PROTOCOL.md.
+ - [ ] Resident mode: replace Watcom's `_interrupt` prologue with hand-written asm hooks (`push cs/pop ds`, own save/restore, `iretd`) and re-run the bisection in docs/wiki/xc-tsr.md. The C hooks wedge the machine because the tiny-model prologue loads DS with segment 0.
+ - [ ] `exec` cannot stream output live (no pipes in DOS). A TSR-free alternative would be a CHKSTATE/command-tail trick or reading the screen while the child runs; not attempted.
+ - [ ] Graphics-mode rendering: mode 13h/EGA dumps can be fetched with `screen --mode memory` but `screen.py` only renders text pages.
+ - [ ] Sector imaging is one sector per request (slow). Batching `count` > 1 in one `T_SECTOR` would cut the round-trip overhead substantially.
+ - [ ] `XC.COM` is ~18 KB because of the Watcom runtime; a size pass (avoid `system()`/`printf` remnants, `-ox` instead of `-os`) may get it under 12 KB.
+ - [ ] Windows/WinFsp mount is still untested on a real Windows machine (pre-existing).

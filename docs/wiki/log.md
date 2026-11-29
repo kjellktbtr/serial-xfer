@@ -28,3 +28,10 @@ Append-only.  One line per operation.  Format: `YYYY-MM-DD — <verb> <page>: <b
 2026-07-01 — ingest docs/raw/1/: create sources/osdev-articles.md (traceability index for 5 absorbed OSDev/Wikipedia articles)
 2026-07-01 — update x86-real-mode.md: fixed stale sources: (docs/raw/1/ paths), repaired dangling [[sources/nasmdoc]]/[[sources/bios-and-boot]]/[[sources/msdos-int21]] links, removed pyc/OpenWatcom references (not applicable to this project), added to index.md (was orphaned)
 2026-09-19 — update host-tool.md: note print_dir shows mtime per entry (v1); CLI now calls query_version() at session start
+2026-11-29 — create xc-agent.md: code map of the C agent (XC.COM), far-pointer + ACK-pacing conventions
+2026-11-29 — create xc-exec.md: exec design (scratch file, dup2/handle 1, exit codes, 256 KB cap)
+2026-11-29 — create screen-capture.md: T_SCREEN modes, BDA geometry, host rendering, verification trick
+2026-11-29 — create disk-imaging.md: INT 25h contract, flag word on the stack, DOSBox-X 0x80 quirk, speed
+2026-11-29 — create 8086-fidelity.md: map-based opcode check, emulator settings, what is/isn't proven
+2026-11-29 — create xc-tsr.md: resident mode decision — measured failure, verdict "not supported in v1", fix path
+2026-11-29 — update PROTOCOL.md (v2 types 17/20-24, EOF, notes), README.md (agents table, new commands), index.md

@@ -1,0 +1,6 @@
+baseline 2026-11-29T18:33:07+01:00 branch=feat/xc-c-agent
+9488ec340355aff3064284f70dd5b14734ba8186b3e5e3831cfd0a23ef38b79c  XFER.COM
+   993 host.py
+  1438 xfercom.asm
+   888 test_com.py
+  3319 total

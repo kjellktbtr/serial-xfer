@@ -18,6 +18,21 @@ noise.
 └────────────┘                                        └─────────────────────────┘
 ```
 
+## Which agent?
+
+There are two DOS-side agents. They speak the same wire protocol, so the same
+`host.py` drives both — pick by what the machine can take.
+
+| Agent | Written in | Protocol | Features | Size |
+|---|---|---|---|---|
+| `XFER.COM` | hand-written NASM, `cpu 8086` | 1 | files, trees, `dir`, delete/rename, ranged I/O, date/time | 2.6 KB |
+| `XC.COM` | C, Open Watcom, tiny model, `-0` (8086) | 2 | all of the above **plus** `exec`, screen/memory capture, sector imaging, agent info | 18 KB |
+
+`XFER.COM` stays the smallest possible bootstrap for an 8088 machine and is
+unchanged. `XC.COM` is the one to use when you want to *run commands* on the
+target or grab its screen. Build it with `make xc`; there is no linker step and
+no runtime library to install on the DOS side.
+
 ## Features
 
 - **Binary-safe & verified** — COBS framing, per-packet CRC-16, and a whole-file
@@ -332,6 +347,49 @@ and launches DOSBox with COM1 on a TCP nullmodem (`dosbox-xfer.conf`); then driv
 with `host.py --tcp 127.0.0.1:4555`. (DOSBox needs `transparent:1` on the nullmodem
 so the binary stream isn't corrupted by line-state bytes.)
 
+## Command execution, screen capture and imaging — `XC.COM`
+
+```bash
+python3 host.py --port /dev/ttyUSB0 info           # agent banner + protocol version
+python3 host.py --port /dev/ttyUSB0 exec "DIR"     # run a command, capture its output
+python3 host.py --port /dev/ttyUSB0 exec "MEM" --capture mem.txt --echo
+python3 host.py --port /dev/ttyUSB0 screen shot.png      # text screen -> PNG
+python3 host.py --port /dev/ttyUSB0 screen --mode text   # ... or as plain text
+python3 host.py --port /dev/ttyUSB0 screen --mode memory --seg 40 --off 0 --len 32
+python3 host.py --port /dev/ttyUSB0 image A: floppy.img --sectors 2880
+```
+
+`exec` prints the command's stdout verbatim and its exit code on stderr. DOS has
+no pipes, so the agent redirects the child to `XC$$.TMP`, streams it back and
+deletes it again — even if the host disappears mid-transfer. Output is capped at
+256 KB (the `T_EOF` status marks truncation).
+
+`screen` streams the raw text-mode page (character/attribute pairs) and renders
+it on the host: `--mode text` for a plain dump, a `.png` output for a picture
+built from a monospace TTF (`--scale` to enlarge), `--mode memory` for a hexdump
+of any `segment:offset`, `--mode report` for the geometry. Rendering needs
+Pillow: `uv sync --extra screen`.
+
+`image` reads absolute sectors with INT 25h — the self-bootstrap path for a
+machine that has nothing but a serial port. At 9600 baud a 1.44 MB floppy takes
+roughly 45–60 minutes; 2880 sectors × `--sectors`.
+
+Protocol-v2 commands report a clear error when the agent is an old `XFER.COM`
+(`needs agent protocol v2`); nothing else changes for v1/v0 agents.
+
+### Emulator testing (`tests/`)
+
+```bash
+make xc && make e2e      # 31 checks under DOSBox-X, cputype=8086_prefetch
+make test-xc             # resident-mode refusal path (see docs/wiki/xc-tsr.md)
+make test                # the original XFER.COM suite, unchanged
+```
+
+`tests/xc_e2e.py` boots `XC.COM` in DOSBox-X with `cputype=8086_prefetch` (no
+186+ instruction is executed) and COM1 on a TCP nullmodem, then exercises every
+feature through `host.Link` and writes a transcript to `docs/outputs/`.
+`run_dosbox_x.sh` does the same interactively.
+
 ## Limitations
 
 - DOS filenames are **8.3** (≤12 chars), upper-case; the host mangles longer host
@@ -341,6 +399,12 @@ so the binary stream isn't corrupted by line-state bytes.)
 - COM port (1–4) and baud rate are command-line arguments; no recompile needed.
 - `mountfs.py` does not set the DOS timestamp on files written through the mount
   (a future improvement; needs a set-by-name packet).
+- `XC.COM`'s `exec` cannot pipe stdout back live: the command runs to completion
+  first, so an interactive program must not be run that way.
+- Resident (TSR) mode is **not supported** — `XC /R` refuses and points at
+  `docs/wiki/xc-tsr.md`, which records the measured failure and the fix path.
+- `XC.COM` is ~18 KB (a C runtime plus the packet buffers) and needs DOS 3.x+;
+  the 2.6 KB `XFER.COM` remains the choice for the oldest machines.
 
 ## License
 

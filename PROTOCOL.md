@@ -151,3 +151,85 @@ COBS encode/decode, CRC-16/CCITT, CRC-32 (zlib variant), a polled UART driver
 (8N1 9600), and the dispatch loop above over INT 21h file/dir calls. The reference
 is `xfercom.asm` (hand-written NASM, ~2 KB); `test_com.py` exercises every routine
 against `host.py`, so it doubles as a conformance suite.
+
+## Protocol v2 — the C agent (`XC.COM`)
+
+`XC.COM` speaks everything above unchanged and reports **version 2** from
+`T_VERSION`. An old host sees a v1-compatible agent; a new host talking to
+`XFER.COM` sees v1 and refuses the v2 commands with a clear error. Version
+matrix:
+
+| version | agent | adds |
+|---|---|---|
+| 0 | any agent without `T_VERSION` | types 1–9 |
+| 1 | `XFER.COM` | types 10–15 (delete/rename/ranged I/O/raw print) + date/time |
+| 2 | `XC.COM` | types 17, 20–24 below (exec, screen, sector imaging, info, TSR) |
+
+### New packet types (frozen: 1–16 keep their meaning)
+
+| Type | Name | # | Direction | DATA layout |
+|------|------|---|-----------|-------------|
+| INFO | agent banner | 17 | host→agent | — (reply: ACK, `DATA`*, `T_EOF`) |
+| EXEC | run a command | 20 | host→agent | `cmdline` NUL `flags`(1) |
+| SCREEN | screen/memory capture | 21 | host→agent | `mode`(1) `arg0`(2 LE) `arg1`(2 LE) `arg2`(2 LE) |
+| EOF | end of a stream | 22 | agent→host | `total`(4 LE) `status`(2 LE) |
+| TSR | resident control | 23 | host→agent | `action`(1): 0 status, 1 install, 2 uninstall |
+| SECTOR | absolute sector read | 24 | host→agent | `drive`(1) `flags`(1) `first`(4 LE) `count`(1) |
+
+#### `T_EOF` (22)
+
+Terminates every agent→host stream that is *not* a file download. `total` is
+the number of payload bytes the agent sent, `status` is command-specific:
+
+- `EXEC`: the child's exit code (bits 0–14) and bit 15 = "output truncated"
+  (the agent caps captured output at 256 KB);
+- everything else: `0`.
+
+The host ACKs the `T_EOF` like any other packet and verifies `total` against
+the bytes it collected, so a lost tail cannot pass silently.
+
+#### `T_EXEC` (20)
+
+`cmdline` is ASCII, at most 120 bytes, NUL-terminated inside the packet; the
+last DATA byte is the flag byte (bit 0 = also mirror the output on the DOS
+screen, bit 1 = reserved, "keep running after disconnect", not implemented).
+The agent ACKs the request immediately, runs the command through `COMSPEC`, and
+streams the captured stdout as `DATA` packets followed by `T_EOF(total, exit)`.
+
+DOS has no pipes, so the child's stdout is redirected onto `XC$$.TMP` in the
+current directory; the agent removes it on every path, including an aborted
+stream. Note that DOS's own shell returns 0 for an unknown command ("Bad
+command or filename"), so a missing command is visible only in the captured
+text.
+
+#### `T_SCREEN` (21)
+
+- `mode 0` — the active text page: `rows*cols*2` raw bytes (character,
+  attribute) straight out of video memory, so the host decides how to render.
+- `mode 1` — raw memory: `arg0`=segment, `arg1`=offset, `arg2`=length (clamped
+  to the 64 KB segment).
+- `mode 2` — a short text report, e.g. `m03 80x25` (mode, columns × rows).
+
+All three reply ACK, `DATA`*, `T_EOF`.
+
+#### `T_SECTOR` (24)
+
+One request = one 512-byte sector in v2.0. `drive` 0 = A:, `first` is a logical
+sector number. The agent ACKs with a one-byte status (0 = OK, otherwise the DOS
+error code), then streams the 512 bytes as `DATA` packets terminated by
+`T_EOF`. Implementation note: INT 25h is called with the "do not update the
+FAT" bit set and falls back to a plain read if DOS rejects it (DOSBox-X does).
+
+#### `T_TSR` (23)
+
+`action 0` = status, `1` = install, `2` = uninstall. The ACK carries a one-byte
+status (`0` OK, `1` not resident, `2` install refused, `3` busy) and the DATA
+stream describes the resident state. **Resident mode is not supported in v1**:
+see `docs/wiki/xc-tsr.md` for the measured failure. `XC /R` refuses instead of
+wedging the machine, and the agent tells the host to start it at the prompt.
+
+### Porting note
+
+`xfercom.asm` remains the reference implementation for types 1–16;
+`xc.c`/`xc_*.c` is the second reference implementation and the only one with the
+v2 types.

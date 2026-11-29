@@ -123,3 +123,30 @@ old agents' empty ACK to v0, so behaviour with legacy agents is unchanged.
   negotiates the protocol version at session start (previously only the test
   harness did this via `_boot`).
 - `.gitignore`: ignore local test artifacts (`floppy.img`, `tmp/`).
+
+## 2026-11-29 — XC.COM, the C agent (protocol v2)
+
+Added `xc.c`, `xc.h`, `xc_proto.c`, `xc_uart.c`, `xc_fs.c`, `xc_video.c`,
+`xc_exec.c`, `xc_sector.c`, `xc_tsr.c` and `make xc`: an Open Watcom tiny-model
+8086 `.COM` (~18 KB) speaking the same framing and types 1–16 as `XFER.COM` and
+reporting protocol version 2. `XFER.COM` is byte-identical and unchanged.
+
+Features on top of `XFER.COM`: `T_INFO` (17), `T_EXEC` (20, run a command and
+stream its output), `T_SCREEN` (21, text page / memory dump / geometry),
+`T_EOF` (22), `T_TSR` (23) and `T_SECTOR` (24, INT 25h imaging).
+
+Host side: `host.py` gained `info`, `exec`, `screen`, `image`, `tsr` plus
+`Link.read_stream/exec/screen/sector/tsr`, gated on protocol v2; `screen.py`
+renders captures to text/ANSI/PNG. Nothing existing changed behaviour.
+
+Tests: `tests/xc_e2e.py` (31 checks in DOSBox-X `cputype=8086_prefetch`),
+`tests/xc_tsr.py` (11 checks), `tests/xc_harness.py` (emulator harness),
+`make e2e` / `make test-xc`. `test_com.py` still passes unchanged.
+
+Also added `run_dosbox_x.sh`, `tools/make_toolkit_disk.py` (bootable toolkit
+floppy with both agents) and `docs/HARDWARE-8086.md`.
+
+Resident mode: implemented and measured, then **disabled** — the Watcom
+tiny-model `_interrupt` prologue loads DS with segment 0 for a `.COM`, so a
+timer hook written in C wedges the machine. `XC /R` now refuses with a pointer to
+`docs/wiki/xc-tsr.md`.
