@@ -130,9 +130,15 @@ when data actually arrived.
 So on Wine the window and the whole protocol stack above the UART work, but the
 wire does not: `T_VERSION` gets no meaningful answer. Debugging a protocol
 problem there would be misleading. (Windows' own port API — `CreateFile("COM1")` and
-`WriteFile`/`ReadFile`, or `WRITE_PORT_UCHAR` — *is* routed by Wine; turning
-`inport()`/`outport()` into a compile-time choice is the fix, tracked in
-`improvements.md`.)
+`WriteFile`/`ReadFile` — *is* routed by Wine; turning `inport()`/`outport()`
+into a compile-time choice is the fix, tracked in `improvements.md`.)
+
+**And it cannot be shared with the real target.** `CreateFile` is Win32; Win16
+has only `OpenFile` and the COMM.DRV API, and neither opens the port. Measured
+on WfWg 3.11: `OpenFile("COM1", OF_READWRITE)` returns `HFILE_ERROR (-1)` and
+`OpenComm("COM1", ...)` returns `-4` (device not present). That is *why* this
+agent talks to the UART with raw `in`/`out`, and it means a `winapi` build
+would be a Wine-only convenience — never a replacement for the 8086 path.
 
 Two things the Wine run taught that a screenshot alone cannot:
 
