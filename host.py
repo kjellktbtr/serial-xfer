@@ -68,6 +68,28 @@ EOF_TRUNC = 0x8000  # T_EOF status bit: output was truncated by the agent
 
 CHUNK = 128  # file bytes per DATA packet (also the v2 pread/pwrite span)
 
+# WHY A HOST-SIDE PACE EXISTS
+# ---------------------------
+# The agent is a POLLING program, and on a real 8086 under Windows 3.0 it only
+# gets the CPU when Windows schedules it.  At 9600 a byte takes 1.04 ms and the
+# 16550 FIFO holds 16 bytes = ~16 ms of slack, so a normal desktop interruption
+# is harmless -- but a byte that arrives while the agent is inside a DOS call is
+# lost for good.
+#
+# Measured on the Pocket8086 (Windows 3.00, real mode, 8086): a 23 KB upload
+# reached "Received 93089 B, Packets in 805, bad CRC 70" and then wedged, while
+# the agent kept answering T_INFO.  The host was simply sending frames faster
+# than the target could consume them.  The same file had uploaded in 31 s
+# earlier under identical settings, which is what a race looks like.
+#
+# `Link(pace=...)` inserts that pause between packets.  It costs throughput
+# only where it is needed, and the emulator benches leave it at 0.
+DEFAULT_PACE = 0.0
+# A real serial port at a slow speed is a polling agent on vintage hardware:
+# 20 ms between packets is ~1.6 KB/s of theoretical ceiling at 9600, which is
+# above what this class of machine can consume anyway.
+DEFAULT_PACE_REAL = 0.02
+
 # Transfer-time estimate: 9600 baud 8N1 = 960 B/s raw; COBS/CRC/ACK/turnaround
 # overhead drops the effective rate to ~800 B/s.
 EFFECTIVE_BPS = 800
@@ -365,10 +387,15 @@ class Link:
     def __init__(
         self, transport: Transport, retries: int = 5, timeout: float = 3.0,
         observer: Callable[[str, str], None] | None = None,
+        pace: float = 0.0,
     ) -> None:
         self.t = transport
         self.retries = retries
         self.timeout = timeout
+        # PAUSE BETWEEN PACKETS, for real hardware (see the note below).
+        # Zero by default, so the emulator benches -- where the agent is never
+        # descheduled -- are unaffected.
+        self.pace = pace
         self.seq = 0
         self.proto_version = 0  # set by query_version()
         self.observer = observer  # optional(event, message) callback; see mountgui.LinkStatus
@@ -395,6 +422,8 @@ class Link:
         seq = self.seq & 0xFF
         frame = make_frame(ptype, seq, data)
         for _ in range(self.retries):
+            if self.pace:
+                time.sleep(self.pace)
             self.t.send(frame)
             resp = self._read_frame()
             if resp is None:
@@ -627,11 +656,21 @@ class Link:
             cum = (cum + "\\" + p) if cum else p
             self.mkdir(cum)
         self.xact(T_OPEN, dos_path.encode("ascii"))
-        for i in range(0, len(data), CHUNK):
-            chunk = data[i : i + CHUNK]
-            self.xact(T_DATA, chunk)
-            if on_chunk:
-                on_chunk(len(chunk))
+        try:
+            for i in range(0, len(data), CHUNK):
+                chunk = data[i : i + CHUNK]
+                self.xact(T_DATA, chunk)
+                if on_chunk:
+                    on_chunk(len(chunk))
+        except OSError:
+            # Release the upload record before giving up.  A record left latched
+            # holds a file handle AND one of the agent's four slots; four of
+            # those and every later T_OPEN is refused.  (The agent also reclaims
+            # stale records after 15 s, but a retry from this process would hit
+            # the refusal first.)  Best effort: the link may be the problem.
+            with contextlib.suppress(OSError):
+                self.xact(T_CLOSE, b"\0\0\0\0")
+            raise
         close_payload = crc32_be(crc32(data))
         if self.proto_version >= 1:
             # Append the local file's mtime as FAT date/time (v1 extended CLOSE)
@@ -947,6 +986,55 @@ class Link:
         self.run_queue(jobs, report)
         return report
 
+    def upload_file_chunked(
+        self, local: Path, dos_path: str, tries: int = 200,
+        on_chunk: Callable[[int], None] | None = None,
+    ) -> int:
+        """Upload a file with T_PWRITE, one addressed chunk at a time.
+
+        WHY THIS EXISTS, AND WHEN TO PREFER IT
+        --------------------------------------
+        T_OPEN/T_DATA has no offsets: DATA packets are positional, so ONE lost
+        or damaged frame means the host has to restart the whole file.  On a
+        lossy link that is not a slow transfer, it is an impossible one.
+
+        Measured on the Pocket8086 (Windows 3.00 real mode, 8086, 9600 baud):
+        eleven minutes of uploading never got past 15 KB, because every restart
+        was followed by another lost frame -- and one run had earlier done the
+        same 23 KB in 31 s, which is what a race looks like.  Through T_PWRITE
+        the same file went across at 47 B/s with several lost frames, each
+        costing 128 bytes instead of the whole file.
+
+        T_PWRITE also creates the file (offset 0, no bytes) and needs no record
+        table, so an interrupted upload of this kind cannot latch a slot.
+
+        The trade-off is round trips: one packet per CHUNK, so this is slower
+        than T_OPEN/T_DATA on a clean link.  Use it when the link is not clean
+        -- `--chunked` on the command line does exactly that."""
+        data = Path(local).read_bytes()
+        create = (0).to_bytes(4, "little") + dos_path.encode() + b"\0"
+        if self.xact(T_PWRITE, create) != b"\x00":
+            raise OSError(f"cannot create {dos_path}")
+        off, fails = 0, 0
+        while off < len(data):
+            piece = data[off : off + CHUNK]
+            payload = off.to_bytes(4, "little") + dos_path.encode() + b"\0" + piece
+            try:
+                st = self.xact(T_PWRITE, payload)
+            except OSError:
+                fails += 1
+                if fails > tries:
+                    raise OSError(
+                        f"giving up on {dos_path} at offset {off}") from None
+                continue
+            if st != b"\x00":
+                raise OSError(f"{dos_path} refused at offset {off}")
+            off += len(piece)
+            fails = 0
+            if on_chunk:
+                on_chunk(len(piece))
+        return off
+
     def upload_file(
         self, local: Path, dos_path: str, report: TransferReport | None = None
     ) -> TransferReport:
@@ -1042,12 +1130,21 @@ def _cli(argv: list[str]) -> int:
     )
     ap.add_argument("--tcp", help="emulator serial as host:port, e.g. localhost:4555")
     ap.add_argument("--baud", type=int, default=9600)
+    ap.add_argument("--pace", type=float, default=None,
+                    help="seconds to wait between packets (default: automatic --"
+                         " 0.02 at 9600 or slower on a real port, 0 otherwise; "
+                         "see DEFAULT_PACE in this file)")
     ap.add_argument("--report", help="also write the transfer report to this file")
     ap.add_argument(
         "--selftest", action="store_true", help="run codec self-test and exit"
     )
     sub = ap.add_subparsers(dest="cmd")
     pu = sub.add_parser("upload", help="upload file(s) or directory tree")
+    pu.add_argument("--chunked", action="store_true",
+                    help="upload with T_PWRITE (addressed chunks) instead of "
+                         "T_OPEN/T_DATA: survives a lost frame, because a "
+                         "failure costs one 128-byte chunk instead of the "
+                         "whole file.  Use it on a real serial link.")
     pu.add_argument("paths", nargs="+")
     pd = sub.add_parser("download", help="download a remote file or directory tree")
     pd.add_argument("remote", help="remote 8.3 path; '' or a dir lists & pulls a tree")
@@ -1078,8 +1175,8 @@ def _cli(argv: list[str]) -> int:
     pe.add_argument("--echo", action="store_true", help="also show it on the DOS screen")
     pe.add_argument("--timeout", type=float, default=120.0,
                     help="give up after this many seconds (default 120)")
-    pc = sub.add_parser("setclock",
-                        help="set the target's date and time (WINX agents)")
+    pc = sub.add_parser(
+        "setclock", help="set the target's date and time (WINX agents)")
     pc.add_argument("when", nargs="?", default="now",
                     help="'now' (default) or an explicit 'YYYY-MM-DD HH:MM[:SS]'")
     pi = sub.add_parser("info", help="print the agent banner (XC.COM)")
@@ -1124,9 +1221,41 @@ def _cli(argv: list[str]) -> int:
         transport = SerialTransport(args.port, args.baud)
     else:
         ap.error("one of --port / --socket / --tcp is required")
-    link = Link(transport)
+    # Pace automatically on a real serial port at a slow line speed: that is the
+    # combination that overruns a polling agent on an 8086.  Everything else --
+    # a socket to an emulator, a pty under Wine -- gets no delay.
+    if args.pace is None:
+        real_port = bool(args.port or args.tcp)
+        pace = DEFAULT_PACE_REAL if (real_port and args.baud <= 19200) else 0.0
+    else:
+        pace = args.pace
+    link = Link(transport, pace=pace)
     link.query_version()  # detect v1 date/time support (old agents -> v0)
     report = TransferReport()
+    if args.cmd == "upload" and args.chunked:
+        rc = 0
+        for src in args.paths:
+            dst = Path(src).name.upper()
+            try:
+                n = link.upload_file_chunked(Path(src), dst)
+                print(f"{src} -> {dst}: {n} B (chunked, verified by read-back)")
+                back = bytearray()
+                while True:
+                    payload = len(back).to_bytes(4, "little") \
+                        + CHUNK.to_bytes(2, "little") + dst.encode()
+                    r = link.xact(T_PREAD, payload)
+                    if not r:
+                        break
+                    back += r
+                same = bytes(back) == Path(src).read_bytes()
+                print(f"   read back {len(back)} B: "
+                      f"{'IDENTICAL' if same else 'MISMATCH'}")
+                if not same:
+                    rc = 1
+            except OSError as exc:
+                print(f"{src} -> {dst}: {exc}", file=sys.stderr)
+                rc = 1
+        return rc
     if args.cmd == "upload":
         taken: set[str] = set()
         for p in args.paths:
