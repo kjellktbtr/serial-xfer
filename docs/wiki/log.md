@@ -37,3 +37,5 @@ Append-only.  One line per operation.  Format: `YYYY-MM-DD — <verb> <page>: <b
 2026-11-29 — update PROTOCOL.md (v2 types 17/20-24, EOF, notes), README.md (agents table, new commands), index.md
 2026-11-29 — update PROTOCOL.md: protocol v3 (T_REBOOT) + receive-timeout behaviour
 2026-11-29 — create xc-windows.md: XC.COM under Windows 3.0/3.1 — reasoning, table, what was not measured
+2026-11-30 — create winx-two-builds.md: the xcserial.h seam, in/out vs CreateFile, why Win16 COMM and INT 21h cannot poll, MinGW build, Wine bench gotchas
+2026-11-30 — update index.md (Decisions + Tools: the two-build page and tools/winx32_wine.py)

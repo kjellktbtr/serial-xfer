@@ -39,9 +39,11 @@ Update this file whenever a wiki page is created or significantly changed.
 
 ### Decisions
 - [protocol-versioning.md](protocol-versioning.md) — Why T_VERSION=16 handshake instead of a hard protocol break; design rationale
+- [winx-two-builds.md](winx-two-builds.md) — WINX built twice: `xcserial.h` seam, `in`/`out` vs `CreateFile`+`COMMTIMEOUTS`, why Win16 COMM/INT 21h cannot poll, the MinGW-vs-Watcom build, Wine bench gotchas
 - [xc-tsr.md](xc-tsr.md) — Resident mode: design, measured failure, verdict (not supported in v1), fix path
 
 ### Tools
+- `tools/winx32_wine.py` / `.sh` — Wine bench for WINX32.EXE: `up` / `check` / `down`, same checks as the QEMU bench (see winx-two-builds.md)
 - [winx-bench.md](winx-bench.md) — `tools/winx_bench.py` (QEMU) and `tools/winx_wine.sh` (Wine, display only): benches for WINX.EXE, its status window, and the rendering bugs they exposed
 
 ### GUI

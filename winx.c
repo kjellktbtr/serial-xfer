@@ -66,6 +66,24 @@
 #define T_ACK     0x10
 #define T_NAK     0x11
 
+/* GetWinFlags()/WF_PMODE are Win16 calls: they say whether the Windows we are
+ * running under is in protected mode, which decides whether the B800 text page
+ * can be read at all.  In the Win32 build the question answers itself (a Win32
+ * program is always in protected mode), and the symbols do not exist, so both
+ * the call and the constants are wrapped here. */
+#ifdef WINX_WIN32
+#define WINX_PMODE 1
+/* A Win32 window procedure is a plain __stdcall function; `_export` (the Win16
+ * export attribute), FAR and PASCAL all come from the Win16 headers, where they
+ * mean "make this a far exported function with 16-bit arguments".  The window
+ * only uses WM_PAINT/WM_TIMER/WM_SIZE, so a 32-bit WndProc with the 32-bit
+ * argument types is all it needs. */
+#define WINX_WNDPROC long WINAPI
+#else
+#define WINX_PMODE ((GetWinFlags() & WF_PMODE) ? 1 : 0)
+#define WINX_WNDPROC long FAR PASCAL _export
+#endif
+
 #define WINX_VERSION 3
 #define EXE_NAME     "WINX"
 #define WINX_COPYRIGHT "GPL-2.0-only"
@@ -75,17 +93,21 @@
 #include "winx_build.h"
 
 /* ------------------------------------------------------------------------- */
-/* Port I/O — #pragma aux so that none of this needs the C runtime.          */
+/* Serial port.                                                              */
+/*                                                                           */
+/* This file is built twice: as WINX.EXE (Win16, real hardware, `in`/`out` on */
+/* the 16550) and as WINX32.EXE (Win32, under Wine, CreateFile("COM1")).  The */
+/* only platform-specific part is xcserial.h, which each build satisfies with  */
+/* its own file; see that header for why one executable cannot do both.      */
+/*                                                                           */
+/* The agent addresses the UART by register offset from v_base, exactly as    */
+/* the hardware wants (base+5 is the line status register, base+0 the data    */
+/* register).  The Win32 build keeps that shape over a CreateFile handle.    */
 /* ------------------------------------------------------------------------- */
 
-static unsigned char inport(unsigned port);
-#pragma aux inport = "in al, dx" parm [dx] value [al] modify [ax];
-
-static void outport(unsigned port, unsigned char val);
-#pragma aux outport = "out dx, al" parm [dx] [al] modify [];
+#include "xcserial.h"
 
 static unsigned      v_base = 0x3F8;     /* COM1                              */
-static unsigned      v_div  = 2;         /* 115200/57600                      */
 static char          v_baud[8] = "57600";
 
 /* ------------------------------------------------------------------------- */
@@ -186,17 +208,15 @@ static char *put_ul(char *p, unsigned long v, unsigned width, char pad);
 /* UART — non-blocking in both directions.                                   */
 /* ------------------------------------------------------------------------- */
 
+/* Bring the port up.  The register sequence lives in the platform file: the
+ * native build writes it to the chip, the Win32 build turns it into
+ * SetCommState/SetCommTimeouts.  The status of the open is kept so the window
+ * can say why it failed instead of just sitting there. */
+static int v_port_status = XC_PORT_OK;
+
 static void uart_init(void)
 {
-    unsigned b = v_base;
-
-    outport(b + 1, 0x00);                 /* IER: no interrupts              */
-    outport(b + 3, 0x80);                 /* LCR: DLAB on                    */
-    outport(b + 0, (unsigned char)(v_div & 0xFF));        /* DLL              */
-    outport(b + 1, (unsigned char)((v_div >> 8) & 0xFF)); /* DLM              */
-    outport(b + 3, 0x03);                 /* 8N1                             */
-    outport(b + 2, 0xC7);                 /* FCR: FIFO on, cleared           */
-    outport(b + 4, 0x0B);                 /* DTR, RTS, OUT2                  */
+    v_port_status = port_open();
 }
 
 /* Queue one byte for transmission.  Never waits: if the queue is full the byte
@@ -556,7 +576,12 @@ static unsigned long capture_to_file(void)
         file_bpp = bpp;
         ncol = (bpp == 4) ? 16 : 256;
     } else {
-        sbpp = 24;                           /* the device's own depth        */
+        /* Whatever the device really is: 24 bpp on the QEMU bench, 32 bpp on a
+         * Wine (X11) screen.  Asking for a depth the device does not use is
+         * exactly what made GetDIBits fail here -- the first Wine capture came
+         * back as a bare 20-byte header because a 32 bpp screen was asked for
+         * 24 bpp.  So take the device's own depth and repack from there. */
+        sbpp = bpp;
         file_bpp = 8;                        /* we quantise to our own 332
                                               * palette below, so the indices
                                               * still repeat across a desktop */
@@ -621,7 +646,7 @@ static unsigned long capture_to_file(void)
         if (!GetDIBits(hdcMem, hbm, y, n, bits, bi, DIB_RGB_COLORS)) {
             shot_error = "GetDIBits failed"; ok = 0; break;
         }
-        if (y == 0 && ncol && sbpp == 24) {
+        if (y == 0 && ncol && sbpp > 8) {
             /* the palette that matches the 3-3-2 quantisation above */
             static const unsigned char steps[8] = {
                 0, 36, 73, 109, 146, 182, 219, 255 };
@@ -648,13 +673,17 @@ static unsigned long capture_to_file(void)
             unsigned char lb[2];
 
             src = bits + (unsigned long)i * src_bpl;
-            if (file_bpp == 8 && sbpp == 24) {
-                /* 24-bit BGR (the DIB byte order) -> 3-3-2 index.  Quantising
-                 * to our own palette keeps a flat desktop a single index, so
-                 * PackBits still wins; converting to 16 bpp instead preserved
-                 * every pixel's noise and the file grew to 2 MB. */
+            if (file_bpp == 8 && sbpp > 8) {
+                /* BGR (the DIB byte order, 3 or 4 bytes per pixel depending on
+                 * the device) -> 3-3-2 index.  Quantising to our own palette
+                 * keeps a flat desktop a single index, so PackBits still wins;
+                 * converting to 16 bpp instead preserved every pixel's noise
+                 * and the file grew to 2 MB. */
                 unsigned char *o = rowbuf;
-                for (dst = src; dst < src + (unsigned long)w * 3; dst += 3) {
+                unsigned step = sbpp / 8;
+
+                for (dst = src; dst < src + (unsigned long)w * step;
+                     dst += step) {
                     *o++ = (unsigned char)((dst[2] & 0xE0)
                                          | ((dst[1] >> 3) & 0x1C)
                                          | (dst[0] >> 6));
@@ -769,7 +798,7 @@ static void handle_packet(unsigned n)
              * general-protection fault -- which Windows presents as "An error
              * has occurred in your application".  Only a real-mode Windows
              * (3.0 on the 8086) can do it; a protected-mode one must refuse. */
-            if (GetWinFlags() & WF_PMODE) {
+            if (WINX_PMODE) {
                 static char msg[] = "ERR mode 9 needs real-mode Windows";
                 send_ack(seq, 0, 0);
                 stream_start((unsigned char *)msg,
@@ -994,18 +1023,18 @@ static char *put_2(char *p, unsigned v)
 /* "2026-11-30 08:41" from the DOS date/time.  The DOS clock is what the machine
  * actually believes, which is what an operator needs when the box has been off
  * for a month -- a Windows SYSTEMTIME under DOS is the same value anyway. */
-static char *put_datetime(char *p, const struct dosdate_t *d,
-                          const struct dostime_t *tm)
+static char *put_datetime(char *p, int year, int month, int day,
+                          int hour, int minute)
 {
-    p = put_ul(p, d->year, 4, '0');
+    p = put_ul(p, (unsigned long)year, 4, '0');
     *p++ = '-';
-    p = put_2(p, d->month);
+    p = put_2(p, (unsigned)month);
     *p++ = '-';
-    p = put_2(p, d->day);
+    p = put_2(p, (unsigned)day);
     *p++ = ' ';
-    p = put_2(p, tm->hour);
+    p = put_2(p, (unsigned)hour);
     *p++ = ':';
-    p = put_2(p, tm->minute);
+    p = put_2(p, (unsigned)minute);
     *p = 0;
     return p;
 }
@@ -1026,23 +1055,21 @@ static int status_line(unsigned which, char *out)
         break;
 
     case 1:                                     /* port                      */
+        /* The platform describes its own port: "COM1 0x3F8 in/out" on real
+         * hardware, "COM1 CreateFile" under Wine, so a glance at the window
+         * says which build is running and how it reaches the line. */
         p = put_str(p, "Port ");
-        p = put_str(p, (v_base == 0x3F8) ? "COM1" :
-                       (v_base == 0x2F8) ? "COM2" :
-                       (v_base == 0x3E8) ? "COM3" :
-                       (v_base == 0x2E8) ? "COM4" : "?");
-        p = put_str(p, " 0x");
-        {
-            static const char hex[] = "0123456789ABCDEF";
-            *p++ = hex[(v_base >> 12) & 0xF];
-            *p++ = hex[(v_base >> 8) & 0xF];
-            *p++ = hex[(v_base >> 4) & 0xF];
-            *p++ = hex[v_base & 0xF];
-        }
+        (void)port_describe(p, STATUS_LINE_MAX - (int)(p - out) - 1);
+        while (*p) p++;
         p = put_str(p, " at ");
         p = put_str(p, v_baud);
         p = put_str(p, " baud, protocol ");
         p = put_ul(p, WINX_VERSION, 1, '0');
+        if (v_port_status != XC_PORT_OK) {
+            const char *e = port_error_text();
+            p = put_str(p, "  FAILED: ");
+            p = put_str(p, e ? e : "unknown");
+        }
         break;
 
     case 2: {                                   /* connection                */
@@ -1096,11 +1123,9 @@ static int status_line(unsigned which, char *out)
          * machine that had been up for twenty seconds. */
         unsigned long up = st_uptime_ms / 1000UL;
         unsigned ver = GetVersion();            /* 3.10 = 0x0A03             */
-        struct dosdate_t dd;
-        struct dostime_t dt;
+        int dy, dm, dd, th, tm;
 
-        _dos_getdate(&dd);
-        _dos_gettime(&dt);
+        port_now(&dy, &dm, &dd, &th, &tm);
         p = put_str(p, "Up ");
         p = put_ul(p, up / 3600UL, 1, '0');
         *p++ = ':';
@@ -1112,13 +1137,12 @@ static int status_line(unsigned which, char *out)
         p = put_str(p, "  raw ");
         p = put_ul(p, st_rx_raw, 1, '0');
         p = put_str(p, " B  clock ");
-        p = put_datetime(p, &dd, &dt);
+        p = put_datetime(p, dy, dm, dd, th, tm);
         p = put_str(p, "  Win ");
         p = put_ul(p, (unsigned char)(ver & 0xFF), 1, '0');   /* 3 in 0x0A03 */
         *p++ = '.';
         p = put_2(p, (unsigned char)(ver >> 8));
-        p = put_str(p, (GetWinFlags() & WF_PMODE) ? " protected mode"
-                                                  : " real mode");
+        p = put_str(p, WINX_PMODE ? " protected mode" : " real mode");
         break;
     }
     }
@@ -1208,8 +1232,8 @@ static void status_paint(HWND hWnd)
     EndPaint(hWnd, &ps);
 }
 
-long FAR PASCAL _export StatusProc(HWND hWnd, unsigned msg,
-                                   unsigned wParam, LONG lParam)
+WINX_WNDPROC StatusProc(HWND hWnd, unsigned msg,
+                        unsigned wParam, LONG lParam)
 {
     (void)lParam;
     switch (msg) {
@@ -1261,7 +1285,14 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
     WNDCLASS wc;
     MSG      msg;
     int      running = 1;
+    /* Win16's SetTimer returns HANDLE; Win32's returns UINT_PTR (an integer).
+     * One declaration has to serve both, and the Win16 headers have no
+     * UINT_PTR, so the build selects the type. */
+#ifdef WINX_WIN32
+    UINT_PTR timer;
+#else
     HANDLE   timer;
+#endif
     char     line[STATUS_LINE_MAX];     /* only fed to status_line(), never
                                          * handed to GDI                       */
 
@@ -1331,6 +1362,7 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
 
         st_polls++;
         tx_drain();
+        port_flush();           /* Win32 build: push queued bytes to the port */
         rx_poll();
         stream_poll();
     }

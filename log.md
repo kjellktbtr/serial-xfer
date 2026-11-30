@@ -262,3 +262,50 @@ Three rendering bugs, all found by comparing `WINX.DAT` with the screenshot:
 
 Verified on the real WfWg 3.11 (QEMU): the window renders cleanly, `check` is
 12/12, and `T_INFO` reports `Win 3.10 protected mode`.
+
+## 2026-11-30 11:48 — WINX built twice: WINX.EXE (in/out) and WINX32.EXE (CreateFile)
+
+The agent's only platform-dependent part was its serial port, so it is now the
+seam `xcserial.h` and there are two implementations, each linked into its own
+executable:
+
+- `WINX.EXE` — `xcserial_native.c`, `in`/`out` on the 16550. Windows 3.x on real
+  hardware. Unchanged behaviour: `winx_bench.py check` still 12/12 on WfWg 3.11
+  (QEMU), status line now reads `Port COM1 0x03F8 in/out at 57600`.
+- `WINX32.EXE` — `xcserial_win32.c`, `CreateFile("COM1")` + `COMMTIMEOUTS`.
+  Runs under Wine. `winx32_wine.py check` 11/11.
+
+`xcserial_win32.c` answers the same `inport()`/`outport()` calls the UART code
+makes and presents a 16550-shaped register view over the handle, so `winx.c`
+keeps one copy of the framing, packets, streams and window with no `#ifdef`
+around its UART code. Four `#ifdef WINX_WIN32` spots remain, each for a genuine
+16/32-bit API difference: `WF_PMODE` (Win16-only), the WndProc declaration,
+`SetTimer`'s return type, and the date/time source.
+
+Measured, before writing the second backend — why the Win16 COMM API could not
+do this job under Wine: `OpenComm("COM1")` returns a valid id and `WriteComm`
+reaches the host, but `ReadComm(id, buf, 32)` blocks until all 32 bytes arrive
+and `GetCommError` blocks whenever the queue is empty. A cooperative agent may
+never wait on the line, and Win16 has no non-blocking read. The DOS route fails
+the same way (INT 21h AX=4406h answers "ready" on an empty queue, then AH=3Fh
+blocks). `CreateFile` gives a read that returns 0 bytes immediately, and Wine
+maps the name through `dosdevices`/`HKLM\Software\Wine\Ports`.
+
+Two bugs in the new code, both found by running it: the 24 bpp capture path
+assumed a 24 bpp device, and a Wine (X11) screen is 32 bpp, so `GetDIBits` failed
+and the capture came back as a bare header — the rule is now "capture at
+whatever depth the device really is"; and the bench's pty transport returned the
+ACK plus the first bytes of the next frame, which `host._read_frame()` read as
+garbage, so it now keeps a read buffer.
+
+Also: `winx32_wine.py` / `.sh` — a Wine bench with the same checks as the QEMU
+one, starting in ~1 s instead of a full Windows boot. It sets the port mapping
+in the registry, because Wine rewrote the `dosdevices/com1` symlink back to
+`/dev/ttyS0` twice, and it kills a stale `WINX32.EXE` first, because `wineserver
+-k` left one running that answered every request while the new instance could
+not open the port.
+
+Verified: `make WINX.EXE` and `make winx32` both warning-free; `winx_bench.py
+check` 12/12 (QEMU, WfWg 3.11); `winx32_wine.py check` 11/11 (Wine 11.22); capture
+decodes to a correct 1024x768 PNG; `test_com.py` ALL TESTS PASS (XFER.COM
+sha256 unchanged); `xc_e2e.py` 31 passed, 0 failed.

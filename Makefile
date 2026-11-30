@@ -1,7 +1,7 @@
 # serial-xfer — build the DOS agents and run the test suites.
 # SPDX-License-Identifier: GPL-2.0-only
 
-.PHONY: all test lint format clean xc test-xc e2e winx FORCE
+.PHONY: all test lint format clean xc test-xc e2e winx winx32 FORCE
 
 WATCOM  ?= /opt/watcom
 WCBIN   := $(WATCOM)/binl
@@ -38,9 +38,39 @@ winx_build.h: FORCE
 
 FORCE:
 
-WINX.EXE: winx.c pbpack.c pbpack.h winx_build.h
-	$(WCL) -bt=windows -l=windows -ml -2 -zq -w=3 \
-	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE winx.c pbpack.c
+# Two executables from one agent.  The agent itself (winx.c) is identical in
+# both; the difference is the serial seam (xcserial.h):
+#
+#   WINX.EXE    Win16, `in`/`out` on a real 16550.  Windows 3.x on real
+#               hardware (an 8086/286/386 in real mode).
+#   WINX32.EXE  Win32, CreateFile("COM1") + COMMTIMEOUTS.  Under Wine, and any
+#               Windows with the Win32 layer (Win32s, NT, 9x).
+#
+# They cannot be one binary: CreateFile does not exist in the Win16 API.  See
+# xcserial.h for the measurements that ruled out every 16-bit alternative.
+WINX_SRC := winx.c pbpack.c
+
+WINX.EXE: $(WINX_SRC) pbpack.h xcserial.h xcserial_native.c winx_build.h
+	$(WCL) -bt=windows -l=windows -ml -2 -zq -w=3 -dXC_UART_NATIVE \
+	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE $(WINX_SRC) xcserial_native.c
+
+winx32: WINX32.EXE
+
+# The 32-bit build is MinGW's gcc, not Open Watcom's NT target.  Watcom's Win16
+# driver cannot produce it at all (CreateFile does not exist in Win16), and its
+# NT target dug a hole that was not worth filling: wlink has no `nt_win` system
+# name, `-l=nt` links a console start-up (two starting addresses), and the
+# hand-rolled wlink command loses the start-up objects that supply main() and
+# the stack probe.  MinGW is installed here and produces a correct PE in one
+# command.  The Windows import libraries are therefore not needed either.
+CC32    ?= i686-w64-mingw32-gcc
+CC32FLAGS ?= -mwindows -O2 -Wall -DWINX_WIN32
+
+winx32: WINX32.EXE
+
+WINX32.EXE: winx.c pbpack.c xcserial_win32.c winx32main.c pbpack.h \
+            xcserial.h winx_build.h
+	$(CC32) $(CC32FLAGS) -o $@ winx.c pbpack.c xcserial_win32.c winx32main.c
 
 # Build the C agent (Open Watcom, tiny model, 8086 code).
 xc: XC.COM
@@ -68,4 +98,4 @@ format:
 	ruff format .
 
 clean:
-	rm -f XFER.COM XC.COM WINX.EXE *.o
+	rm -f XFER.COM XC.COM WINX.EXE WINX32.EXE *.o

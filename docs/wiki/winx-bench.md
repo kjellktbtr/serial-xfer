@@ -5,6 +5,7 @@ sources:
   - tools/winx_bench.py
   - windows/indydesk/qemu/system-adv.qcow2
 related:
+  - "[[winx-two-builds]]"
   - "[[xc-windows]]"
   - "[[screen-capture]]"
   - "[[host-tool]]"
@@ -88,19 +89,46 @@ preemptive-scheduling case; the Pocket8086 runs Windows 3.0 in real mode.
 8. Never write `SYSTEM.INI` with Python `read_text`/`write_text` — it dropped
    `[386Enh]` and Windows refused to start. `sed -i` is byte-safe.
 
-## Wine: a display bench, not a protocol bench
+## Wine: now a real protocol bench (WINX32.EXE)
 
-`tools/winx_wine.sh` runs `WINX.EXE` on a private Xvfb display and screenshots
-it. It is **only good for the window**: this agent talks to the UART with raw
-`in`/`out` instructions, and under Wine those hit the host's real I/O ports, so
-`T_VERSION` never gets an answer there (measured: `version: 0`). Use the QEMU
-bench whenever the protocol is what you are testing.
+`tools/winx32_wine.py` (driven by `tools/winx32_wine.sh`) runs the **Win32 build**
+under Wine with COM1 on a pty and runs the same checks as this QEMU bench:
+`python3 tools/winx32_wine.py check` → 11/11 in about 20 s, against ~90 s for a
+QEMU boot. That is the cycle to use while changing protocol code.
 
-It is genuinely useful for the UI, though: a full `wine` + screenshot cycle is
-about 10 seconds against ~90 seconds for a QEMU boot. Every layout and font bug
-below was found this way and then confirmed on the real WfWg 3.11.
+`tools/winx_wine.sh` still exists and still runs `WINX.EXE` for **display only**:
+that build drives the UART with raw `in`/`out`, which under Wine hit the host's
+I/O ports, so `T_VERSION` never gets an answer (measured: `version: 0`).
 
-### Can Wine give COM1 a virtual port, like QEMU does?
+### Why a second executable, and not this one
+
+`HKLM\Software\Wine\Ports` maps `COM1` to any Unix device path and that does
+work (`COM1 REG_SZ /tmp/wt2/ttyW` is accepted), and Wine traps privileged
+`in`/`out` so a Win16 program does not fault — but the emulated 16550 is **not
+attached** to that device. Measured with a Win16 program polling the same
+registers `rx_poll()` does:
+
+```text
+LSR single read: 0xFF      RBR single read: 0xFF
+IIR: 0xFF                  MCR after write 0x0B: 0xFF
+THRE(0x20) 1   DR(0x01) 1
+```
+
+Every read returns `0xFF`, including a register that had just been written
+(`in` never reads back `out`). With `DR` permanently set, `rx_poll()` "sees" a
+byte on every poll: the `raw` counter rose from 208 384 to 489 472 in nine
+seconds (**≈31 000 bytes/s of pure garbage**) on an idle pty.
+
+The Win16 COMM API does not close the gap either — `OpenComm`/`WriteComm` work
+under Wine, but `ReadComm` blocks until the full count arrives and
+`GetCommError` blocks whenever the queue is empty, and a cooperative agent may
+never wait on the line. The DOS route fails the same way.
+
+`CreateFile("COM1")` + `COMMTIMEOUTS` does work, and Win16 has no `CreateFile`,
+so it is a second executable: **WINX32.EXE**. Full detail in
+[[winx-two-builds]].
+
+## Can Wine give COM1 a virtual port, like QEMU does?
 
 **No — not for this agent.** Wine does have both halves of the feature, but they
 do not meet:

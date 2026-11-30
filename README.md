@@ -33,6 +33,19 @@ unchanged. `XC.COM` is the one to use when you want to *run commands* on the
 target or grab its screen. Build it with `make xc`; there is no linker step and
 no runtime library to install on the DOS side.
 
+There is also a **Windows agent**, built twice from one source because its only
+platform-dependent part is the serial port (`xcserial.h`):
+
+| Agent | Port | Runs on |
+|---|---|---|
+| `WINX.EXE` (12 KB, Win16) | `in`/`out` on the 16550 | Windows 3.x, real hardware |
+| `WINX32.EXE` (162 KB, Win32) | `CreateFile("COM1")` + `COMMTIMEOUTS` | Wine, Win32s, NT, 9x |
+
+It is useful on a vintage machine because a DOS agent stops answering as soon as
+Windows owns the CPU, while a Windows agent keeps getting time. Build with `make
+winx` and `make winx32` (MinGW). Wine's Win16 COMM API cannot drive it —
+`ReadComm`/`GetCommError` block — which is why the second executable exists.
+
 ## Features
 
 - **Binary-safe & verified** — COBS framing, per-packet CRC-16, and a whole-file
@@ -323,6 +336,10 @@ A prebuilt `XFER.COM` is included. To rebuild after editing `xfercom.asm`:
 nasm -f bin xfercom.asm -o XFER.COM     # ~2 KB flat binary, no linker
 # or:
 make
+
+make xc        # XC.COM   (Open Watcom, DOS)
+make winx      # WINX.EXE (Open Watcom, Win16 — real hardware)
+make winx32    # WINX32.EXE (MinGW, Win32 — Wine)
 ```
 
 ## Wire protocol
@@ -346,6 +363,13 @@ To exercise it against a real DOS emulator instead, `run_dosbox.sh` builds the C
 and launches DOSBox with COM1 on a TCP nullmodem (`dosbox-xfer.conf`); then drive it
 with `host.py --tcp 127.0.0.1:4555`. (DOSBox needs `transparent:1` on the nullmodem
 so the binary stream isn't corrupted by line-state bytes.)
+
+For the Windows agent there are two benches, both driving it with `host.py`:
+
+```bash
+python3 tools/winx_bench.py check    # WINX.EXE, WfWg 3.11 in QEMU (~90 s, 12 checks)
+python3 tools/winx32_wine.py check   # WINX32.EXE, Wine on a pty (~20 s, 11 checks)
+```
 
 ## Command execution, screen capture and imaging — `XC.COM`
 
