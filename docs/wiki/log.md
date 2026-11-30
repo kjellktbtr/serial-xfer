@@ -42,3 +42,4 @@ Append-only.  One line per operation.  Format: `YYYY-MM-DD — <verb> <page>: <b
 2026-11-30 — create winx-file-api.md: xcfiles.h seam, paced listing/download state machines, the ACK rule (deafness + doubled upload), WinExec-based T_EXEC, the chdir path rule, mounting
 2026-11-30 — update index.md (new page); PROTOCOL.md gains a WINX.EXE capabilities section; README agent table + mount recipe; winx-two-builds.md and winx-bench.md refreshed
 - 2026-11-30 — winx-two-builds.md: new section on the Win16 DGROUP limit, the `Memory size:` check, and the near-vs-far parameter trap that cost the first attempt.
+- 2026-11-30 — winx-two-builds.md: DGROUP limit section (earlier today); no new page for T_SETTIME yet.

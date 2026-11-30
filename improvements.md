@@ -119,3 +119,40 @@ wcl ... -fm=winx.map ... && grep "Memory size" winx.map
 - [ ] `execbuf` is 8 KB of far memory held for the life of the process.  It
       could be freed at the end of the T_EOF ACK, which needs the stream state
       to know *which* buffer ended.
+
+## T_EXEC is unreliable on Windows 3.00 real mode
+
+Measured on the Pocket8086: `exec SETCLK ...` left the agent latched emitting
+one empty DATA keepalive per second forever, and it never answered again.  The
+same command works on the WfWg 3.11 bench in 1.2 s.  `WinExec` + a batch file +
+polling for a result file is a pile of assumptions that a real-mode 3.0 kernel
+does not honour the same way.
+
+- [ ] Find out *where* it wedges: does `WinExec` return, does the child run, is
+      it the `fx_open_read(exec_rc)` poll, or the `PeekMessage` pump inside it?
+      A version of the handler that writes a progress letter to `WINX.DAT`
+      around each step would answer it — the window is the only console there.
+- [ ] Consider not implementing `T_EXEC` at all on Win16 and NAKing it, so a
+      host gets a clear "unsupported" instead of a wedged agent.  A dedicated
+      command packet (like `T_SETTIME`) is reliable where `T_EXEC` is not.
+- [ ] The keepalive storm is a symptom worth guarding: an exec that hangs still
+      pings once a second, which looks like a *live* agent to any watchdog.  A
+      bounded ping count for one operation would make a wedge visible.
+- [ ] An interrupted upload truncates the target file, because `T_OPEN`
+      creates/truncates before the first byte arrives (this left `WINX.EXE` as
+      a 512-byte stub on the Pocket).  A host-side guard — upload to a temp
+      name and rename on success — would make `host.py upload` safe to
+      interrupt.  The agent cannot do it alone: it does not know a rename is
+      coming.
+- [ ] `T_SETTIME` returns one aggregate status; the Win32 backend can only say
+      "both refused" because `SetLocalTime` takes a single SYSTEMTIME.  Fine for
+      a clock, but the asymmetry is worth knowing.
+
+## SETCLK.COM covers what T_EXEC cannot
+
+347 bytes, `INT 21h` AH=2Bh/2Dh, one argument, real exit code.  On the Pocket it
+is the only way to set the clock.
+
+- [x] Write it and verify it on the bench (sets, and refuses an impossible date).
+- [ ] Not yet proven on the Pocket8086 — the agent wedged before it could run.
+      It is on the machine as `C:\SETCLK.COM`, byte-identical to the built one.

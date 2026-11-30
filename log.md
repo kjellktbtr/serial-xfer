@@ -476,3 +476,82 @@ Verified: `tools/winx32_wine.py check` 24/24, `tools/winx_bench.py check` 24/24
 (WfWg 3.11, 24 bpp, capture 37,072 B decoded), `test_com.py` ALL TESTS PASS,
 `tests/xc_e2e.py` 31 passed / 0 failed.  `XFER.COM` and `XC.COM` sha256
 unchanged.  The real 8086 start is still to be confirmed by the operator.
+
+## 2026-11-30 19:30 — Setting the clock exposed four T_EXEC and upload bugs
+
+Asked to set the date and time on the Pocket8086. `DATE`/`TIME` are interactive
+and cannot be driven through `T_EXEC`, which turned out to be four separate
+faults plus one missing feature.
+
+### 1. An interactive command hung the agent and left COMMAND.COMs behind
+
+`exec DATE` printed "Enter new date (mm-dd-yy):" and waited for a keystroke that
+can never arrive: `WinExec` gives the child an inherited console, and Windows
+owns the keyboard.  The command outlived the agent's 60 s timeout, and every run
+left one more `COMMAND.COM`.  <NUL on stdin did **not** terminate it.
+
+Fixed by prefixing the command with `ECHO.|`, the DOS idiom for "one empty line
+then end of input".  Measured on the WfWg 3.11 bench: **81 s → 1.2 s**.
+
+### 2. Concurrent commands returned each other's output
+
+The scratch files were the fixed constants `WINX$$.BAT/.TMP/.RC`.  A timed-out
+child finishes late and writes its own `.RC`, so the *next* `T_EXEC` saw a stale
+RC, concluded "done", and read whichever `.TMP` was on disk.  Measured:
+`exec VER` returned `DATE`'s text, `exec ECHO HI` timed out, and the agent then
+answered protocol v0 to everything with orphans left running.
+
+Scratch names are now per-command (`WXn0.BAT`, `WXn0.TMP`, `WXn0.RC`).
+
+### 3. An interrupted upload wedged the agent for good
+
+The upload record table has 4 entries and a slot was only freed by `T_CLOSE`.
+Abandoned uploads (host killed, Ctrl-C) left records latched **with their file
+handles open**, so every later `T_OPEN` was NAKed — while `T_INFO` still
+answered, which made the agent look healthy.  On the Pocket this took two
+interrupted uploads to make a 23 KB upload impossible: 4000 retries of
+"no ACK for packet type 1".  `T_OPEN` now reclaims records that have seen no
+DATA for 15 s.  Verified: five killed uploads in a row, `T_OPEN` still works.
+
+Side effect worth knowing: an interrupted upload **truncates the target file**,
+because `T_OPEN` creates/truncates before the first byte arrives.  On the Pocket
+this left `WINX.EXE` as a 512-byte stub.
+
+### 4. T_EXEC's timeout is 20 s, not 60
+
+It is also the worst case the host waits, and `host.py`'s stream deadline is ~8 s.
+
+### New: T_SETTIME (type 26) and `host.py setclock`
+
+Win16 has no `SetCurrentTime` — `win16.h` declares only the getter
+`GetCurrentTime`.  DOS has both, and the agent already reaches DOS for every file
+call, so `fx_setclock()` uses `INT 21h` AH=2Bh (set date) and AH=2Dh (set time),
+implemented in both file backends.
+
+```
+host.py setclock                 # now, local time
+host.py setclock "2026-11-30 19:30"
+```
+
+Payload `year(2 LE) month day hour minute second`, reply 1 status byte: bit 0 =
+date refused, bit 1 = time refused.  DOS validates, so `02-30` is refused and
+nothing is stored.  Verified on the bench: status 0 sets `2030-12-31 23:59`,
+status 1 refuses `2030-02-30` and leaves the clock alone.
+
+### New: `tools/setclk.asm` → `SETCLK.COM` (347 bytes)
+
+```
+SETCLK 20261130193000
+```
+
+Sets date and time in one non-interactive call and returns an exit code.  It
+exists because `T_EXEC` is unreliable on Windows 3.00 real mode, and because it
+tests the same `INT 21h` path `T_SETTIME` uses.  Verified on the bench.
+
+Gotcha found while writing it: DOS supplies the command tail as
+`" <args> "` — a **leading and a trailing space**.  The first version parsed 16
+characters instead of 14 and read the trailing space as a digit, so every
+invocation printed its usage message.
+
+Verified: `winx_bench.py check` 24/24, `winx32_wine.py check` 24/24,
+`test_com.py` PASS, `xc_e2e.py` 31/0.
