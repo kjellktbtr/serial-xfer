@@ -156,3 +156,33 @@ is the only way to set the clock.
 - [x] Write it and verify it on the bench (sets, and refuses an impossible date).
 - [ ] Not yet proven on the Pocket8086 — the agent wedged before it could run.
       It is on the machine as `C:\SETCLK.COM`, byte-identical to the built one.
+
+## The positional upload path is still not reliable on an 8086
+
+Pacing at 20 ms and a resumable `--chunked` upload both work, but plain
+`upload` (T_OPEN/T_DATA) still loses frames on the Pocket8086 at 9600 and then
+restarts forever.  Measured: one frame in eleven corrupt even paced.
+
+- [ ] Find the real floor: try 30/50/100 ms pacing and see where `bad CRC`
+      reaches 0.  The current 20 ms was picked from arithmetic, not measured.
+- [ ] `T_OPEN` is the slow step (it truncates an existing file through
+      `fx_open_write`), and it sits in the window where the host is already
+      sending.  A host side that waits proportionally longer after T_OPEN would
+      be a cheap fix.
+- [ ] Consider making `--chunked` the default for a real port.  It is slower on a
+      clean link but it is the only path that has ever completed a 23 KB upload
+      to this machine.
+- [ ] The agent could raise its own receiving tolerance: `MAX_REC` is 4 and a
+      slot is held by one file, but the deeper issue is that a busy 8086 drops
+      bytes.  A larger UART-FIFO trigger level (14 instead of 1) would let it
+      batch reads instead of polling per byte — untested, but it is what the
+      16550 FIFO is for.
+- [ ] `host.py upload` writes to the final name, so an interrupted upload
+      truncates the target (this left `WINX.EXE` as a 512-byte stub).  Upload to
+      a temp name and rename on success.
+
+## T_EXEC on Windows 3.00 real mode
+
+Already listed above; the Pocket8086 wedged inside `T_EXEC` once and had to be
+restarted by hand.  Until that is understood, treat `T_EXEC` as unsafe there and
+use dedicated packets (`T_SETTIME`) or `SETCLK.COM` instead.

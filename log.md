@@ -555,3 +555,58 @@ invocation printed its usage message.
 
 Verified: `winx_bench.py check` 24/24, `winx32_wine.py check` 24/24,
 `test_com.py` PASS, `xc_e2e.py` 31/0.
+
+## 2026-11-30 20:49 — Pacing, and an upload that survives a lost frame
+
+The clock was set and verified on the Pocket8086 (see the entry above), but a
+plain `host.py upload` of the same 23 KB agent kept wedging.  Two causes, both
+addressed.
+
+### The host was outrunning the target
+
+`Received 93089 B, Packets in 805, bad CRC 70` — one frame in eleven was being
+corrupted, with retries compounding it.  A polling agent on an 8086 only gets the
+CPU when Windows schedules it, and a byte that arrives during a DOS call is gone.
+
+`Link(pace=...)` now inserts a delay between packets.  `host.py` picks **20 ms**
+automatically for a real port at 19200 baud or slower; sockets and ptys get 0, so
+the emulator benches and the Wine bench are untouched.
+
+### One lost frame restarted the whole file
+
+`T_OPEN`/`T_DATA` is positional — DATA packets have no offset — so a single lost
+frame means the host must resend the file from the beginning.  On a link that
+loses a frame now and then, a large file therefore **never finishes**; it is not
+slow, it is impossible.  That is what the retry storms in the log were.
+
+`upload --chunked` uses `T_PWRITE`, which carries an explicit offset:
+
+```bash
+host.py --port /dev/ttyS0 --baud 9600 upload --chunked WINX.EXE
+```
+
+A failure costs one 128-byte chunk, and it needs no upload record, so it cannot
+latch one of the agent's four slots.  It is slower on a clean link (one round
+trip per chunk) and that is the point of making it a flag rather than the
+default.
+
+Also: `upload_file_once()` now releases its upload record when a DATA packet
+fails, instead of leaving a latched slot behind for the next attempt to trip
+over.
+
+### Verified on the real machine
+
+```
+$ host.py --port /dev/ttyS0 --baud 9600 upload --chunked WINX.EXE
+WINX.EXE -> WXFRESH.EXE: 23822 B (chunked, verified by read-back)
+   read back 23822 B: IDENTICAL
+```
+
+47 B/s on that link — slow, but it *completed*, several times, which the
+positional path could not.  `test_com.py` PASS, `winx32_wine.py check` 24/24.
+
+### Still open
+
+`T_OPEN` itself remains slow enough on this machine to lose frames even with
+20 ms of pacing, so the ordinary upload path is not reliable there yet.  See
+`improvements.md`.
