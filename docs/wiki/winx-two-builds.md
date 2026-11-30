@@ -31,8 +31,16 @@ So the port became a seam and the agent is built twice:
 
 | Build | Implementation | Port | Target |
 |---|---|---|---|
-| `WINX.EXE` (11.5 KB, NE) | `xcserial_native.c` | `in`/`out` on the 16550 | Windows 3.x, real hardware |
-| `WINX32.EXE` (162 KB, PE) | `xcserial_win32.c` | `CreateFile("COM1")` + `COMMTIMEOUTS` | Wine, Win32s, NT, 9x |
+| `WINX.EXE` (22 KB, NE) | `xcserial_native.c` + `xcfiles_win16.c` | `in`/`out` on the 16550, DOS INT 21h for files | Windows 3.x, real hardware |
+| `WINX32.EXE` (179 KB, PE) | `xcserial_win32.c` + `xcfiles_win32.c` | `CreateFile("COM1")`, Win32 handle API for files | Wine, Win32s, NT, 9x |
+
+## Two seams, not one
+
+The port was the first platform seam. The **disk** is the second, added when the
+agent learned the file API: Win16 reaches DOS with `_dos_open`/`_dos_findfirst`,
+Win32 has no such calls at all. `xcfiles.h` declares a neutral `fx_*` surface and
+each build satisfies it (`xcfiles_win16.c`, `xcfiles_win32.c`), so `winx.c`
+contains no file `#ifdef` either. Full detail in [[winx-file-api]].
 
 ## The seam (`xcserial.h`)
 

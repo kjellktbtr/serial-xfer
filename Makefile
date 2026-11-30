@@ -50,9 +50,11 @@ FORCE:
 # xcserial.h for the measurements that ruled out every 16-bit alternative.
 WINX_SRC := winx.c pbpack.c
 
-WINX.EXE: $(WINX_SRC) pbpack.h xcserial.h xcserial_native.c winx_build.h
+WINX.EXE: $(WINX_SRC) pbpack.h xcserial.h xcfiles.h xcserial_native.c \
+          xcfiles_win16.c winx_build.h
 	$(WCL) -bt=windows -l=windows -ml -2 -zq -w=3 -dXC_UART_NATIVE \
-	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE $(WINX_SRC) xcserial_native.c
+	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE $(WINX_SRC) \
+	    xcserial_native.c xcfiles_win16.c
 
 winx32: WINX32.EXE
 
@@ -68,9 +70,10 @@ CC32FLAGS ?= -mwindows -O2 -Wall -DWINX_WIN32
 
 winx32: WINX32.EXE
 
-WINX32.EXE: winx.c pbpack.c xcserial_win32.c winx32main.c pbpack.h \
-            xcserial.h winx_build.h
-	$(CC32) $(CC32FLAGS) -o $@ winx.c pbpack.c xcserial_win32.c winx32main.c
+WINX32.EXE: winx.c pbpack.c xcserial_win32.c xcfiles_win32.c winx32main.c \
+            pbpack.h xcserial.h xcfiles.h winx_build.h
+	$(CC32) $(CC32FLAGS) -o $@ winx.c pbpack.c xcserial_win32.c \
+	    xcfiles_win32.c winx32main.c
 
 # Build the C agent (Open Watcom, tiny model, 8086 code).
 xc: XC.COM

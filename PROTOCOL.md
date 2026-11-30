@@ -235,6 +235,49 @@ wedging the machine, and the agent tells the host to start it at the prompt.
 `xc.c`/`xc_*.c` is the second reference implementation and the only one with the
 v2 types.
 
+## `WINX.EXE` — the Windows agent
+
+`WINX.EXE` (Win16) and `WINX32.EXE` (Win32, for Wine) are one agent built twice;
+see `docs/wiki/winx-two-builds.md`.  Both report **version 3** and implement the
+frozen protocol plus the v2/v3 extensions, with three deliberate omissions:
+
+| | implemented | notes |
+|---|---|---|
+| 1–15 | yes | upload, download, listing, ranged I/O, name operations, raw print |
+| 16, 17 | yes | version, info |
+| 20, 21, 22 | yes | exec, screen, EOF |
+| 23 TSR | **no** | a resident mode means nothing to a Windows application — NAKed |
+| 24 SECTOR | **no** | raw sector imaging is `XC.COM`'s job — NAKed |
+| 25 REBOOT | **no** | resetting a user's Windows box mid-session is a footgun — NAKed |
+
+`T_INFO`'s counters line ends with `caps 1-17,20-22`, so a host (or an operator
+reading `host.py info`) can tell this agent from an older four-type build without
+probing it.  `T_MSG` and `T_RAW` are accepted but have no DOS screen to print on:
+the text goes to the status window's activity line.
+
+### Relative paths
+
+A payload path without a drive letter is resolved against the directory
+`WINX.EXE` was started from — the agent `chdir()`s there once at start-up, which
+is what makes `host.py upload WINX.EXE` land next to the agent rather than in
+`C:\WINDOWS`.  Absolute paths (`C:\...`, `\...`) are used verbatim, so a
+listing of `C:\` works as expected.  This is the same rule for every file type.
+
+### `T_EXEC` blocks the agent
+
+Win16 has no non-blocking spawn-with-stdout, and `WinExec` cannot wait for or
+report on a child.  The agent therefore **stops pumping its message loop** for
+the command's run time (capped at 60 s): it launched `<COMSPEC> /C WINX$$.BAT`,
+and it polls for the `WINX$$.RC` file that batch writes while servicing only the
+serial line.  The request is ACKed *before* the work starts, so the host sees the
+accept immediately; the `DATA` stream that follows is late by exactly the
+command's runtime.  Hosts must not treat that gap as a dead link —
+`host.py exec --timeout` sets the deadline accordingly.
+
+The exit code arrives in `T_EOF`'s status word exactly as for `XC.COM` (bits
+0–14, bit 15 = output truncated at 8 KB, which is smaller than `XC.COM`'s 256 KB
+because a Win16 small-model build must keep the capture in one static buffer).
+
 ## Protocol v3 — reset on request
 
 One addition; every v2 type keeps its meaning. `XC.COM` reports **3**.

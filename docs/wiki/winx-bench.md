@@ -93,7 +93,7 @@ preemptive-scheduling case; the Pocket8086 runs Windows 3.0 in real mode.
 
 `tools/winx32_wine.py` (driven by `tools/winx32_wine.sh`) runs the **Win32 build**
 under Wine with COM1 on a pty and runs the same checks as this QEMU bench:
-`python3 tools/winx32_wine.py check` → 11/11 in about 20 s, against ~90 s for a
+`python3 tools/winx32_wine.py check` → 24/24 in about 25 s, against ~90 s for a
 QEMU boot. That is the cycle to use while changing protocol code.
 
 `tools/winx_wine.sh` still exists and still runs `WINX.EXE` for **display only**:

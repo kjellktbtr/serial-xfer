@@ -25,9 +25,12 @@ decoded to PNG, and a NAK for an unsupported type.
 - [x] Add the Win32/Wine build that reaches COM1 through `CreateFile`.
 - [x] Run `host.py` against it under Wine and compare with the QEMU bench
       (`tools/winx32_wine.py check` vs `tools/winx_bench.py check`).
-- [ ] Teach WINX a file API so it can download `SHOT.RLE` itself, instead of
+- [x] Teach WINX a file API so it can download `SHOT.RLE` itself, instead of
       writing it in the guest directory and leaving the fetch to the filesystem
       (XC.COM has one; the Win16 agent has only `_lcreat`/`_lwrite`).
+      Done: `xcfiles.h` seam + `T_LIST`/`T_GET`/`T_PREAD`/`T_PWRITE`, so
+      `host.py download SHOT.RLE` now fetches a capture with no filesystem
+      access at all, and `tools/winx_mount.py` mounts the machine.
 - [ ] Exercise the 4 bpp palettised capture branch: both benches are 24/32 bpp,
       so the path the Pocket8086's VGA takes is still untested.
 
@@ -50,3 +53,39 @@ system, which is exactly why `winx.c` uses raw `in`/`out` in the first place.
 A `winapi` build would therefore be a *Wine-only* convenience, not a portable
 improvement, and `WINX.EXE` for the 8086 must keep the raw path regardless.
 Not worth doing unless Wine is wanted as a protocol bench for its own sake.
+
+## WINX: what is still missing after the file API
+
+The agent now answers every frozen-protocol type except `T_TSR` (23),
+`T_SECTOR` (24) and `T_REBOOT` (25), which are deliberately absent: a resident
+mode and "reset this machine" make no sense for a Windows application, and raw
+sector imaging is `XC.COM`'s job.
+
+- [ ] `T_EXEC` blocks the message loop for the command's run time.  It has to:
+      Win16 has no non-blocking spawn-with-stdout, and `WinExec` cannot wait.
+      A long command therefore makes the agent look dead to the host until it
+      finishes (60 s hard cap).  A future version could spawn the batch, return
+      immediately and stream the capture on the *next* request, but then the
+      exit code arrives out of band and `host.py exec` would need a second
+      round trip.  Not worth it until someone actually runs long commands.
+- [ ] `T_EXEC`'s captured output is capped at 8 KB (`EXEC_MAX`), versus XC.COM's
+      256 KB.  A Win16 small-model build has to keep it in one static buffer
+      (the stream needs the bytes valid until the host ACKs the `T_EOF`), and
+      1 MB of RAM is the real limit.  8 KB is a directory listing and change;
+      `TYPE BIG.TXT` truncates, and says so via `T_EOF` status bit 15.
+- [ ] The listing cursor is a single static in each backend (`fx_dir_open`), so
+      a second `T_LIST` while one is running is NAKed rather than interleaved.
+      `host.py` never does that, but a future concurrent host should not assume
+      it can.
+- [ ] `fx_rename` is `rename()` on Win16 and `MoveFileA` on Win32, so it will
+      refuse a cross-directory move that the other allows (DOS `INT 21h AH=56h`
+      is same-directory only).  Both fail the same way for the caller, which is
+      what matters, but the asymmetry is worth knowing.
+- [ ] The 4 bpp palettised capture branch is still untested in the sense that
+      matters: it has never produced a *decoded* image on the Pocket8086, only
+      the report that a file was written.  Uploading the new WINX.EXE and
+      running `host.py screen` + `download SHOT.RLE` there will settle it.
+- [ ] `mountfs.py`'s crawler is depth-first through a queue with one round trip
+      per directory; at 2.5 KB/s a deep `WINDOWS` tree is minutes.  A bulk
+      "list N directories per request" packet would help, but it is a protocol
+      change and the frozen types are full.

@@ -38,13 +38,29 @@ platform-dependent part is the serial port (`xcserial.h`):
 
 | Agent | Port | Runs on |
 |---|---|---|
-| `WINX.EXE` (12 KB, Win16) | `in`/`out` on the 16550 | Windows 3.x, real hardware |
-| `WINX32.EXE` (162 KB, Win32) | `CreateFile("COM1")` + `COMMTIMEOUTS` | Wine, Win32s, NT, 9x |
+| `WINX.EXE` (22 KB, Win16) | `in`/`out` on the 16550 | Windows 3.x, real hardware |
+| `WINX32.EXE` (179 KB, Win32) | `CreateFile("COM1")` + `COMMTIMEOUTS` | Wine, Win32s, NT, 9x |
 
 It is useful on a vintage machine because a DOS agent stops answering as soon as
 Windows owns the CPU, while a Windows agent keeps getting time. Build with `make
 winx` and `make winx32` (MinGW). Wine's Win16 COMM API cannot drive it —
 `ReadComm`/`GetCommError` block — which is why the second executable exists.
+
+The Windows agent speaks the same wire protocol as `XC.COM`, so the same
+`host.py` drives it: **upload, download, `dir`, ranged read/write (in-place
+editing), mkdir/rename/delete, screen capture and `exec`**. It reports protocol
+version 3 and lists what it answers (`caps 1-17,20-22`) in `host.py info`; TSR,
+sector imaging and reboot are deliberately absent — they belong to `XC.COM`.
+`WINX`'s `T_EXEC` blocks the agent for the command's run time (Win16 has no
+non-blocking spawn-with-stdout), so pass `exec --timeout` for a slow command.
+
+Because it can list, read and write, the machine mounts like any other:
+
+```bash
+tools/winx_mount.sh --port /dev/ttyS0 --baud 57600 /mnt/pocket   # WINX.EXE or XC.COM
+```
+
+That is `mountfs.py` with the device chosen for you; see "Mount tool" below.
 
 ## Features
 
@@ -285,6 +301,23 @@ Failed files are retried indefinitely; **Ctrl-C** stops and prints the report
 
 ## Mount tool — `mountfs.py`
 
+For a machine running `WINX.EXE` there is a wrapper that picks the port, checks
+that the agent answers and then mounts:
+
+```bash
+tools/winx_mount.sh --port /dev/ttyS0 --baud 57600 /mnt/pocket
+# ... ls, cat, cp, mv, rm as usual ...
+fusermount -u /mnt/pocket
+```
+
+The crawler walks the whole tree before it returns and every directory costs a
+round trip — 2.5 KB/s is real — so mount `C:\DOS` rather than all of `C:\` when
+the tree is deep. File contents are fetched on demand, so `ls`/`stat` are instant
+once the crawl finishes. Relative paths on a WINX machine resolve next to
+`WINX.EXE` (the agent `chdir()`s there at start-up).
+
+The rest of this section describes the underlying `mountfs.py` directly.
+
 Mount the DOS disk as a local filesystem (needs the `[mount]` extra + libfuse):
 
 ```bash
@@ -367,8 +400,8 @@ so the binary stream isn't corrupted by line-state bytes.)
 For the Windows agent there are two benches, both driving it with `host.py`:
 
 ```bash
-python3 tools/winx_bench.py check    # WINX.EXE, WfWg 3.11 in QEMU (~90 s, 12 checks)
-python3 tools/winx32_wine.py check   # WINX32.EXE, Wine on a pty (~20 s, 11 checks)
+python3 tools/winx_bench.py check    # WINX.EXE, WfWg 3.11 in QEMU (~90 s, 24 checks)
+python3 tools/winx32_wine.py check   # WINX32.EXE, Wine on a pty (~25 s, 24 checks)
 ```
 
 ## Command execution, screen capture and imaging — `XC.COM`

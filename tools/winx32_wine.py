@@ -102,6 +102,16 @@ class PtyTransport:
         return True
 
     def read_until(self, term: bytes, timeout: float = 4.0) -> bytes:
+        """Wait for `term` for the whole `timeout`, not just the first poll.
+
+        The first version returned b"" as soon as a single 100 ms poll came up
+        empty, which made every reply slower than 100 ms look like a dead link:
+        `T_EXEC` blocks the agent's message loop for the command's run time, so
+        the reply there is seconds late by design and always failed.  A real
+        serial port does not behave that way either -- host.SerialTransport
+        keeps reading until its deadline -- so this loops until `timeout` and
+        only then hands back an empty result.
+        """
         end = time.time() + timeout
         while True:
             i = self.buf.find(term)
@@ -109,12 +119,9 @@ class PtyTransport:
                 out, self.buf = self.buf[:i + len(term)], self.buf[i + len(term):]
                 return out
             left = end - time.time()
-            if left <= 0 or not self._fill(min(0.1, left)):
-                if not self.buf:
-                    return b""
-                # nothing more coming before the deadline: hand back what there is
-                # rather than spinning; the caller's delimiter check decides.
+            if left <= 0:
                 return b""
+            self._fill(min(0.1, left))
 
     def drain(self) -> int:
         """Throw away whatever is left from a previous session."""
@@ -287,15 +294,83 @@ class WineBench:
                    "SHOT.RLE is in the guest",
                    f"{shot.stat().st_size:,} B" if shot.is_file() else "missing")
 
+            # --- the file API -------------------------------------------
+            # This is what makes the agent usable from a modern computer, and
+            # what mountfs.py is built on.  Both directions are checked against
+            # the guest's own filesystem, so "the protocol said OK" is not the
+            # evidence -- the bytes on the disk are.
+            guest = PREFIX / "drive_c" / "winx32"
+            entries = link.list_dir("*.*")
+            names = [n for n, _, _, _ in entries if n not in (".", "..")]
+            expect(bool(names), "listing has entries", str(sorted(names)[:6]))
+            expect(all(mt is not None for n, _, _, mt in entries
+                       if n not in (".", "..")),
+                   "listing carries dates")
+
+            payload = bytes(range(256)) * 47 + b"tail"      # 12,036 B, binary
+            src = HOME / "bench_up.bin"
+            src.write_bytes(payload)
+            link.upload_file_once(str(src), "BENCHUP.BIN")
+            disk = guest / "BENCHUP.BIN"
+            expect(disk.is_file() and disk.read_bytes() == payload,
+                   "upload is byte-identical on the guest disk",
+                   f"{disk.stat().st_size:,} B" if disk.is_file() else "missing")
+
+            back = HOME / "bench_down.bin"
+            link.download_file_once("BENCHUP.BIN", str(back))
+            expect(back.read_bytes() == payload, "download round-trips",
+                   f"{back.stat().st_size:,} B")
+
+            expect(link.pread("BENCHUP.BIN", 100, 50) == payload[100:150],
+                   "ranged read")
+            link.pwrite("BENCHR.TXT", 0, b"0123456789")
+            link.pwrite("BENCHR.TXT", 5, b"XYZ")
+            expect(link.pread("BENCHR.TXT", 0, 12) == b"01234XYZ89",
+                   "ranged write overwrites in place")
+            link.create_empty("BENCHE.TXT")
+            expect(link.pread("BENCHE.TXT", 0, 1) == b"",
+                   "an empty write creates a 0-byte file")
+
+            link.mkdir("BENCHDIR")
+            expect((guest / "BENCHDIR").is_dir(), "mkdir")
+            link.rename("BENCHR.TXT", "BENCHM.TXT")
+            expect((guest / "BENCHM.TXT").is_file(), "rename")
+            link.delete("BENCHM.TXT")
+            link.delete("BENCHE.TXT")
+            link.delete("BENCHUP.BIN")
+            expect(not (guest / "BENCHM.TXT").exists(), "delete")
+            link.rmdir("BENCHDIR")
+            expect(not (guest / "BENCHDIR").exists(), "rmdir")
+
+            # T_MSG/T_RAW have no DOS screen to print on, so they go to the
+            # status window; they must still be ACKed or host.py's transfer
+            # summary is silently NAKed.
+            link.message("bench says hello")
+            link.raw(b"bench raw line\r\n")
+            expect(True, "T_MSG and T_RAW are ACKed")
+
+            # T_EXEC blocks the agent's message loop, so the first reply is the
+            # command's own run time -- keep the deadline above it.
+            link.timeout = 30.0
+            link.xact(host.T_EXEC, b"ECHO WINXBENCH\x00\x01")
+            out, status = link.read_stream()
+            expect(b"WINXBENCH" in out and status == 0,
+                   "exec returns the command's output", out.decode("latin1").strip()[:40])
+            link.timeout = 8.0
+
+            expect(link.query_version() == 3, "still answering after the file API")
+
         if ok:
             with self.link() as link:
                 # A request type this agent does not implement must be NAKed, not
                 # ACKed: an empty ACK reads as "done, zero bytes" and made an
-                # upload look like a CRC failure.  T_RAW (15) is not gated by the
-                # host's version checks, so the NAK really comes off the wire.
+                # upload look like a CRC failure.  T_TSR (23) is the right probe
+                # now that files/exec/raw are implemented -- a resident mode is
+                # meaningless for a Windows application and is deliberately not
+                # there.  host.py does not gate it, so the NAK comes off the wire.
                 try:
-                    link.raw(b"x")
-                    expect(False, "unsupported type is NAKed", "T_RAW was accepted")
+                    link.xact(host.T_TSR, b"\x00")
+                    expect(False, "unsupported type is NAKed", "T_TSR was accepted")
                 except OSError as e:
                     expect("no ACK" in str(e), "unsupported type is NAKed", str(e)[:60])
                 expect(link.query_version() == 3, "still answering after a NAK")

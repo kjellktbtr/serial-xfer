@@ -1126,11 +1126,14 @@ def _cli(argv: list[str]) -> int:
         print(link.info())
         return 0
     elif args.cmd == "exec":
-        import socket as _socket
-
+        # A command that takes longer than one frame deadline must not look like
+        # a dead link: WINX's T_EXEC blocks its message loop for the whole
+        # command (Win16 has no non-blocking spawn-with-stdout), so the wait for
+        # the first DATA packet is the command's own run time.  `--timeout` was
+        # parsed but never applied here until now, which made a slow command
+        # fail after the link's default 3 s.
         if args.timeout:
-            with _socket.suppress(AttributeError):
-                pass
+            link.timeout = float(args.timeout)
         try:
             out, status = link.exec(args.command, 1 if args.echo else 0)
         except OSError as exc:

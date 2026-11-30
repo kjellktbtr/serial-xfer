@@ -48,6 +48,7 @@
 #include <io.h>
 #include <dos.h>
 #include <string.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include "pbpack.h"
 
@@ -55,16 +56,45 @@
 #define FRAME_MAX   600
 #define PKT_MAX     600
 
+/* Packet types.  1..16 are the frozen base protocol plus the v1/v2 numbers
+ * from XFER.COM/XC.COM, so host.py drives all three agents with one code path.
+ * Numbers 23..25 (TSR, sector imaging, reboot) stay unimplemented on purpose:
+ * a resident mode and "reset the machine" make no sense for a Windows
+ * application, and raw sectors are XC.COM's job. */
 #define T_OPEN    1
 #define T_DATA    2
 #define T_CLOSE   3
 #define T_QUIT    4
+#define T_GET     5
+#define T_MKDIR   6
+#define T_LIST    7
+#define T_ENTRY   8
+#define T_MSG     9
+#define T_DEL     10
+#define T_RMD     11
+#define T_REN     12
+#define T_PREAD   13
+#define T_PWRITE  14
+#define T_RAW     15
 #define T_VERSION 16
 #define T_INFO    17
+#define T_EXEC    20
 #define T_SCREEN  21
 #define T_EOF     22
 #define T_ACK     0x10
 #define T_NAK     0x11
+
+#define ACT_NONE  0xFFFFUL          /* status window: "no progress bar"       */
+
+#define MAX_REC   4                 /* open uploads at once (as XC.COM)       */
+#define EXEC_MAX  8192UL            /* captured command output cap            */
+/* T_EXEC scratch files, beside the agent.  They are removed on every path; a
+ * machine that lost power mid-command may leave one, and the next command
+ * overwrites it. */
+#define EXEC_BAT  "WINX$$.BAT"
+#define EXEC_TMP  "WINX$$.TMP"
+#define EXEC_RC   "WINX$$.RC"
+#define EXEC_TIMEOUT_MS 60000UL     /* a command that never returns          */
 
 /* GetWinFlags()/WF_PMODE are Win16 calls: they say whether the Windows we are
  * running under is in protected mode, which decides whether the B800 text page
@@ -107,8 +137,16 @@
 
 #include "xcserial.h"
 
+/* The disk is the second platform seam, for the same reason the UART is the
+ * first: Win16 reaches DOS through _dos_open()/_dos_findfirst(), Win32 has no
+ * such calls at all.  xcfiles.h declares the neutral surface, one .c per
+ * build implements it, and none of the protocol code below knows which is
+ * linked.  See xcfiles.h. */
+#include "xcfiles.h"
+
 static unsigned      v_base = 0x3F8;     /* COM1                              */
 static char          v_baud[8] = "57600";
+static long          v_baud_wanted;      /* 0 = the build default (57600)      */
 
 /* ------------------------------------------------------------------------- */
 /* Buffers.  Small model: all near, in DGROUP.                               */
@@ -214,9 +252,62 @@ static char *put_ul(char *p, unsigned long v, unsigned width, char pad);
  * can say why it failed instead of just sitting there. */
 static int v_port_status = XC_PORT_OK;
 
+/* Parse the command line for a baud rate: `WIN WINX.EXE 9600`.
+ *
+ * WHY THIS MATTERS ON REAL HARDWARE
+ * ---------------------------------
+ * At 57600 a byte arrives every 174 us, so the 16550's 16-byte FIFO holds only
+ * 2.8 ms of slack.  This agent can only poll when Windows schedules it, and a
+ * single disk write or window paint takes longer than that on an 8086 -- so the
+ * FIFO overruns and the host sees bad-CRC frames (measured on the Pocket8086:
+ * 82 bad frames and a stalled upload).  XC.COM does not have this problem
+ * because a DOS program can poll in a tight loop.
+ *
+ * The cure is the line speed: at 9600 a byte takes 1.04 ms, so the FIFO holds
+ * ~16 ms -- comfortably more than any Windows interruption on this class of
+ * machine.  Running slower is faster than dropping frames.
+ *
+ * A number on the command line selects it; no argument keeps 57600, so an
+ * existing shortcut behaves exactly as before.
+ */
+static void baud_from_cmdline(const char *cmd)
+{
+    const char *p = cmd;
+    unsigned long v = 0;
+    int digits = 0;
+
+    if (p == 0)
+        return;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10UL + (unsigned long)(*p - '0');
+        p++;
+        digits++;
+        if (digits > 6)
+            return;
+    }
+    if (digits == 0 || v < 300UL || v > 115200UL)
+        return;
+    /* store it as the printable baud, which is what the window and T_INFO show */
+    {
+        char tmp[8];
+        unsigned n = 0, i;
+
+        do {
+            tmp[n++] = (char)('0' + (v % 10UL));
+            v /= 10UL;
+        } while (v && n < sizeof tmp);
+        for (i = 0; i < n; i++)
+            v_baud[i] = tmp[n - 1 - i];
+        v_baud[n] = 0;
+    }
+    v_baud_wanted = (long)atol(v_baud);
+}
+
 static void uart_init(void)
 {
-    v_port_status = port_open();
+    v_port_status = port_open_named(0, v_baud_wanted);
 }
 
 /* Queue one byte for transmission.  Never waits: if the queue is full the byte
@@ -322,10 +413,25 @@ static unsigned char far *st_ptr;          /* next byte to send              */
 static unsigned long      st_left;         /* bytes remaining                */
 static unsigned char      st_seq;          /* DATA sequence number           */
 static unsigned long      st_total;        /* total length, for T_EOF        */
+static unsigned           st_status;       /* T_EOF status (T_EXEC exit code)*/
 static unsigned char      st_eof_sent;     /* T_EOF out, waiting for its ACK */
 static unsigned char      st_active;       /* 1 while the host owes us an ACK */
 static unsigned long      st_ms;           /* GetTickCount() of the last send */
 #define ST_TIMEOUT_MS 3000UL
+
+/* The two handle-backed paced transfers: a file download and a directory
+ * listing.  Declared here, far from their machinery, because wire_ack() and
+ * paced_poll() step them.  Only one of the three paced things -- these or an
+ * in-memory stream -- can be running at a time, which is why they share the
+ * st_ms watchdog clock. */
+static unsigned char  dl_active;
+static unsigned char  ls_active;
+static unsigned char  dl_wait;          /* an ACK is owed for the last frame  */
+static unsigned char  ls_wait;
+static int            dl_handle;
+static void           paced_poll(void);
+
+static void ka_forget(void);
 
 static void stream_send_next(void)
 {
@@ -345,8 +451,8 @@ static void stream_send_next(void)
         b[1] = (unsigned char)((st_total >> 8) & 0xFF);
         b[2] = (unsigned char)((st_total >> 16) & 0xFF);
         b[3] = (unsigned char)((st_total >> 24) & 0xFF);
-        b[4] = 0;                               /* status: 0 = complete     */
-        b[5] = 0;
+        b[4] = (unsigned char)(st_status & 0xFF);
+        b[5] = (unsigned char)((st_status >> 8) & 0xFF);
         send_packet(T_EOF, st_seq, b, 6);
         st_eof_sent = 1;
     }
@@ -363,8 +469,10 @@ static void stream_start(unsigned char far *data, unsigned long n)
     st_left     = n;
     st_total    = n;
     st_seq      = 0;
+    st_status   = 0;
     st_eof_sent = 0;
     st_active   = 1;
+    ka_forget();                /* a stale keepalive may not outlive this   */
     status_start("sending to the host", n);
     stream_send_next();
 }
@@ -377,6 +485,37 @@ static void stream_poll(void)
         st_active = 0, st_eof_sent = 0;
 }
 
+/* Same watchdog for the two handle-backed state machines.  An abandoned
+ * download or listing -- the host closed the port mid-transfer, or a request
+ * was answered and then ignored -- must not stay latched forever, or the agent
+ * would refuse the next T_GET/T_LIST.  st_ms is shared because only one of the
+ * three can be running at a time. */
+static void paced_poll(void)
+{
+    unsigned long idle;
+
+    if (dl_active) {
+        idle = (unsigned long)(GetTickCount() - st_ms);
+        if (idle > ST_TIMEOUT_MS) {
+            if (dl_handle >= 0)
+                fx_close(dl_handle);
+            dl_handle = -1;
+            dl_active = 0;
+            dl_wait = 0;
+            status_done("download abandoned");
+        }
+    }
+    if (ls_active) {
+        idle = (unsigned long)(GetTickCount() - st_ms);
+        if (idle > ST_TIMEOUT_MS) {
+            fx_dir_close();
+            ls_active = 0;
+            ls_wait = 0;
+            status_done("listing abandoned");
+        }
+    }
+}
+
 /* Zero-length DATA packets sent while a long operation runs.
  *
  * A GDI capture of a 1280x800 screen takes several seconds, and host.py gives
@@ -385,41 +524,162 @@ static void stream_poll(void)
  * stream").  A DATA packet with no payload is the cheapest cure -- the host
  * ACKs it, adds zero bytes to the payload and restarts its read deadline -- and
  * it doubles as a progress tick. */
-static unsigned ka_pending;
+/* WHICH KEEPALIVES DO WE STILL OWE?  (a measured bug lived here)
+ * -----------------------------------------------------------------
+ * The first version kept a *count* of outstanding keepalives and recognised an
+ * ACK by "type is 0x10, no stream is running, the count is non-zero".  That is
+ * wrong, because T_ACK is 0x10 and T_VERSION is also 16: a genuine version
+ * query is a 0x10 packet as well.  `host.py` sends it with a 1-byte payload,
+ * and the old check only consumed an *empty* one -- so once the count went
+ * positive, every real T_VERSION was swallowed by the keepalive branch and
+ * never dispatched.
+ *
+ * Measured on the Pocket8086 (Windows 3.0 real mode) after one T_SCREEN mode 0:
+ * 200 consecutive version queries ignored; the agent only answered again after
+ * ~111 empty ACKs had been pushed at it to drain the count.  The host reads
+ * silence as "protocol v0", so every later command failed with "needs agent
+ * protocol v2".
+ *
+ * So record the *sequence numbers* instead: a keepalive ACK is only consumed
+ * when it matches a sequence number we actually used, and it is consumed
+ * exactly once.  Anything else falls through to normal dispatch and a real
+ * T_VERSION is never mistaken for one.
+ */
+#define KA_RING 32
+static unsigned char ka_seq_ring[KA_RING];
+static unsigned       ka_n;                  /* entries in use               */
+
+static void ka_forget(void)
+{
+    ka_n = 0;
+}
 
 static void keepalive(void)
 {
     static unsigned char dummy;
     static unsigned char ka_seq;
 
+    /* NEVER queue more pings than the ring can name.  A 640x480 capture on an
+     * 8086 sends one ping per band (120 of them) and each ACK must find its
+     * own sequence number in the ring; when the ring overflowed, the extra ACKs
+     * matched nothing and were dispatched as T_VERSION requests, putting
+     * unsolicited replies in front of the stream the host was reading.
+     * Measured on the Pocket8086: `screen` timed out with
+     * "timeout/garbage while reading an agent stream" while the agent itself
+     * stayed healthy.  Bounding the pings to the ring also self-limits: if the
+     * host is not ACKing, stop pinging instead of flooding. */
+    if (ka_n >= KA_RING)
+        return;
+    ka_seq_ring[ka_n++] = ka_seq;
     send_packet(T_DATA, ka_seq++, &dummy, 0);
-    ka_pending++;
+    st_ms = GetTickCount();     /* so the >1 s test in the capture loop works */
 }
 
-/* Is this incoming packet the host's ACK for our last packet?
+/* Consume one matching entry; returns 1 when `seq` was an owed keepalive. */
+static int ka_take(unsigned char seq)
+{
+    unsigned i;
+
+    for (i = 0; i < ka_n; i++) {
+        if (ka_seq_ring[i] == seq) {
+            unsigned j;
+            for (j = i + 1; j < ka_n; j++)
+                ka_seq_ring[j - 1] = ka_seq_ring[j];
+            ka_n--;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Outgoing work that the host paces: an in-memory stream (T_INFO, T_SCREEN),
+ * a file download (T_GET) and a directory listing (T_LIST) all advance by one
+ * packet per incoming ACK.  They are mutually exclusive -- the agent serves one
+ * request at a time -- and `wire_ack()` only has to know that *something* is
+ * running. */
+static void dl_next(void);
+static void ls_next(void);
+
+/* Is this incoming packet the host's ACK, or a request from it?
  *
  * T_ACK is 0x10 = 16, which is also T_VERSION, and T_NAK is 0x11 = 17, which is
- * also T_INFO.  The type byte alone cannot tell them apart; direction can.  The
- * protocol is stop-and-wait, so while a stream is in flight the host has no
- * request outstanding: an empty 0x10/0x11 packet can only be our ACK.  When no
- * stream is in flight, 0x10 and 0x11 are ordinary requests.
+ * also T_INFO.  The type byte alone cannot tell the ACK apart from a request --
+ * and an *empty* 0x10 is exactly what both look like, so "empty" does not
+ * settle it either.
+ *
+ * THE TWO BUGS THIS RULE FIXES
+ * ----------------------------
+ * 1. Deafness.  The first version kept a *count* of outstanding keepalives and
+ *    consumed an ACK whenever type was 0x10 and the count was non-zero.  A
+ *    genuine T_VERSION (also 0x10, also empty) was then swallowed and never
+ *    dispatched.  Measured on the Pocket8086 after one T_SCREEN mode 0: 200
+ *    consecutive version queries ignored, answering only after ~111 empty ACKs
+ *    had been pushed at it to drain the count.  Keepalives now carry a sequence
+ *    number we choose, and only an ACK echoing one of those is consumed.
+ * 2. Upload corruption.  The host ACKs the *terminal* CLOSE of a listing or a
+ *    download too, and that ACK arrives after the exchange has already been
+ *    marked done -- so it used to be dispatched as a T_VERSION request.  The
+ *    agent then sent a one-byte version ACK the host was not waiting for, which
+ *    sat in front of the ACK for the next T_OPEN: the host retried T_OPEN, the
+ *    agent truncated and re-opened the file under two records, and a 12,036-byte
+ *    upload landed on disk as 24,072 bytes.  `dl_wait`/`ls_wait` record "we
+ *    sent a frame and its ACK is still owed", so the terminal ACK is consumed
+ *    as an ACK, exactly once.
  */
-static int wire_ack(unsigned char type)
+static int wire_ack(unsigned char type, unsigned char seq, unsigned dlen)
 {
-    if (type == T_ACK && !st_active && ka_pending) {
-        ka_pending--;                           /* ACK for a keepalive      */
-        return 1;
+    if (type == T_ACK && dlen == 0) {
+        if (ka_take(seq))                       /* our own keepalive        */
+            return 1;
+        if (dl_wait) {
+            dl_wait = 0;
+            if (dl_active)
+                dl_next();
+            return 1;
+        }
+        if (ls_wait) {
+            ls_wait = 0;
+            if (ls_active)
+                ls_next();
+            return 1;
+        }
+        if (st_active) {
+            if (st_eof_sent) {                  /* the whole stream is done */
+                st_active = 0;
+                st_eof_sent = 0;
+                status_done("sent, waiting");
+            } else {
+                stream_send_next();             /* next DATA, or the T_EOF  */
+            }
+            return 1;
+        }
     }
-    if (!st_active || (type != T_ACK && type != T_NAK))
-        return 0;
-    if (st_eof_sent) {                          /* the whole stream is done */
-        st_active = 0;
-        st_eof_sent = 0;
-        status_done("sent, waiting");
-        return 1;
+    if (type == T_NAK) {
+        /* The host refused a frame we sent: give up on that exchange rather
+         * than retrying forever. */
+        if (dl_active || dl_wait) {
+            if (dl_handle >= 0)
+                fx_close(dl_handle);
+            dl_handle = -1;
+            dl_active = 0;
+            dl_wait = 0;
+            status_done("download refused");
+            return 1;
+        }
+        if (ls_active || ls_wait) {
+            fx_dir_close();
+            ls_active = 0;
+            ls_wait = 0;
+            status_done("listing refused");
+            return 1;
+        }
+        if (st_active) {
+            st_active = 0;
+            st_eof_sent = 0;
+            return 1;
+        }
     }
-    stream_send_next();                         /* next DATA, or the T_EOF  */
-    return 1;
+    return 0;                                   /* an ordinary request      */
 }
 
 /* ------------------------------------------------------------------------- */
@@ -453,7 +713,7 @@ static void dispatch_frame(void)
             }
             /* T_ACK (0x10 = T_VERSION) and T_NAK (0x11 = T_INFO) are told
              * apart from real requests by direction, before dispatch. */
-            if (!wire_ack(pk[0])) {
+            if (!wire_ack(pk[0], pk[1], (unsigned)(len - 4))) {
                 st_rx_packets++;
                 st_rx_bytes += (len >= 6) ? (len - 6) : 0;
                 handle_packet((unsigned)len);
@@ -470,7 +730,11 @@ static void rx_poll(void)
 {
     unsigned guard;
 
-    for (guard = 0; guard < 128; guard++) {
+    /* 512, not 128: at 57600 the 16550 FIFO is full again in 2.8 ms, and this
+     * agent only gets to run when Windows schedules it.  Draining as much as
+     * possible per call is the difference between an occasional dropped byte
+     * and a clean stream on a real 8086. */
+    for (guard = 0; guard < 512; guard++) {
         if (!(inport(v_base + 5) & 0x01))       /* no data ready            */
             break;
         {
@@ -533,6 +797,8 @@ static unsigned char near bandbuf[SHOT_HDR + SHOT_SRC_MAX * SHOT_BAND_ROWS + 102
 static unsigned char near palbuf[256 * 3];
 
 static const char *shot_error;   /* why the last capture failed, for T_INFO   */
+
+static void rx_poll(void);       /* the capture loop services the line itself */
 
 /* Returns the number of bytes written to SHOT_FILE, or 0 on failure. */
 static unsigned long capture_to_file(void)
@@ -703,9 +969,24 @@ static unsigned long capture_to_file(void)
 
         status_step(y + n, h);
 
-        /* one ping per band: keeps the host's read deadline alive and tells
-         * it the capture is still progressing */
-        keepalive();
+        /* One ping per band, only when the wire has been quiet for a while: it
+         * keeps the host's read deadline alive and tells it the capture is
+         * still progressing.  A fast capture (the whole QEMU screen in well
+         * under a second) produces none at all, which is the point -- every
+         * ping costs a packet and a round trip. */
+        if ((unsigned long)(GetTickCount() - st_ms) > 1000UL)
+            keepalive();
+
+        /* SERVICE THE LINE WHILE CAPTURING.  Without this the ACKs for the
+         * pings above queue up in the UART until the capture returns, and any
+         * that no longer matches a ring entry is then dispatched as a real
+         * request (T_ACK is 0x10 and so is T_VERSION), which put an unsolicited
+         * version ACK in front of the host's next reply and desynchronised the
+         * session.  Measured: the agent answered a second capture and was deaf
+         * to everything after it.  Pumping here consumes each ping ACK while
+         * its sequence number is still recorded. */
+        tx_drain();
+        rx_poll();
 
         /* let Windows breathe once per band */
         {
@@ -740,12 +1021,268 @@ static unsigned long capture_to_file(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Files: paths, CRC-32, upload records, downloads and listings.             */
+/*                                                                           */
+/* Everything here speaks the payload layouts of PROTOCOL.md unchanged, so    */
+/* host.py (and mountfs.py on top of it) drives this agent exactly as it      */
+/* drives XC.COM.  What differs is *when*: a DOS agent loops and blocks until */
+/* the host ACKs, this one advances one packet per incoming ACK from the      */
+/* message loop.  download and listing are therefore state machines, not      */
+/* loops -- see wire_ack() for where they are stepped.                       */
+/* ------------------------------------------------------------------------- */
+
+/* The whole-file CRC-32 (zlib polynomial, reflected), byte for byte the same
+ * as xc_proto.c's crc32_upd(), so host.py's zlib.crc32 matches it. */
+static unsigned long crc32_upd(unsigned long crc, const unsigned char *d,
+                               unsigned n)
+{
+    unsigned i;
+    int b;
+
+    crc ^= 0xFFFFFFFFUL;
+    for (i = 0; i < n; i++) {
+        crc ^= (unsigned long)d[i];
+        for (b = 0; b < 8; b++)
+            crc = (crc & 1UL) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+    }
+    return crc ^ 0xFFFFFFFFUL;
+}
+
+/* Open uploads (T_OPEN / T_DATA / T_CLOSE), same table and semantics as XC.COM:
+ * the newest open record is the one that receives DATA. */
+typedef struct {
+    int           used;
+    int           handle;
+    unsigned long crc;
+    unsigned long bytes;
+} rec_t;
+
+static rec_t recs[MAX_REC];
+
+static rec_t *cur_rec(void)
+{
+    int i;
+
+    for (i = MAX_REC - 1; i >= 0; i--)
+        if (recs[i].used)
+            return &recs[i];
+    return 0;
+}
+
+static void rec_release(rec_t *r)
+{
+    if (r) {
+        fx_close(r->handle);
+        r->used = 0;
+    }
+}
+
+/* PATH RESOLUTION
+ * ---------------
+ * The host sends the path it was given, which is usually relative ("README.TXT").
+ * It must not land in whatever directory Windows happens to consider current
+ * (that is C:\WINDOWS for a program started from Program Manager), it must land
+ * next to the agent -- that is what makes `host.py upload WINX.EXE` predictable.
+ *
+ * The first attempt prefixed the agent's own directory onto every relative
+ * path.  That worked on DOS paths and failed the moment the module path was a
+ * long one: under Wine the EXE lives at "Z:\home\...\winx32\WINX32.EXE", and an
+ * 80-byte buffer truncated it into a path that did not exist, so every open and
+ * every FindFirstFile failed.  So instead of prefixing, the agent simply
+ * *changes to* its own directory once at start-up and passes relative paths
+ * through untouched.  No buffer, no truncation, and `T_EXEC`'s commands then
+ * run there too, which is the directory an operator would expect.
+ */
+static char v_agentdir[260] = "";       /* where the agent was started from   */
+static char namebuf[144];               /* one resolved payload path          */
+
+static void agent_dir_init(void)
+{
+#ifdef WINX_WIN32
+    char exe[MAX_PATH];
+#else
+    char exe[144];
+#endif
+    unsigned i, last = 0;
+    int have;
+
+#ifdef WINX_WIN32
+    have = GetModuleFileNameA(0, exe, sizeof exe) != 0;
+#else
+    have = GetModuleFileName(0, exe, sizeof exe) != 0;
+#endif
+    if (!have)
+        return;
+    for (i = 0; exe[i]; i++)
+        if (exe[i] == '\\' || exe[i] == '/')
+            last = i;
+    if (last == 0)                      /* no directory part: nothing to do  */
+        return;
+    for (i = 0; i < last && i + 1 < sizeof v_agentdir; i++)
+        v_agentdir[i] = exe[i];
+    v_agentdir[i] = 0;
+    if (v_agentdir[0])
+        (void)fx_chdir(v_agentdir);     /* best effort: keep going either way */
+}
+
+/* Copy a payload path into namebuf, so the caller has a NUL-terminated string
+ * that survives past the next frame (pk[] is reused). */
+static char *path_resolve(const unsigned char *d, unsigned n)
+{
+    unsigned i = 0;
+
+    while (i < n && i + 1 < sizeof namebuf) {
+        namebuf[i] = (char)d[i];
+        i++;
+    }
+    namebuf[i] = 0;
+    return namebuf;
+}
+
+/* --- T_GET: download, one DATA packet per incoming ACK ------------------
+ *
+ * WHY NOT REUSE stream_start()/st_*
+ * ---------------------------------
+ * The in-memory stream (T_INFO, T_SCREEN) owns a pointer that must stay valid
+ * until the host has ACKed the T_EOF, so every caller hands it a static buffer.
+ * A file cannot be held in memory here (a 640 KB file on a 1 MB machine), so a
+ * download reads the next chunk from the handle as it goes.  Two state
+ * machines, one per need, and the capture/info path stays untouched.
+ */
+
+static unsigned char  dl_seq;
+static unsigned long  dl_total;
+static unsigned long  dl_crc;
+static unsigned       dl_time, dl_date;
+static unsigned char  fbuf[CHUNK];          /* one DATA payload at a time   */
+
+static void dl_finish(void)
+{
+    unsigned char tail[8];
+
+    tail[0] = (unsigned char)(dl_crc >> 24);
+    tail[1] = (unsigned char)((dl_crc >> 16) & 0xFF);
+    tail[2] = (unsigned char)((dl_crc >> 8) & 0xFF);
+    tail[3] = (unsigned char)(dl_crc & 0xFF);
+    tail[4] = (unsigned char)(dl_time & 0xFF);
+    tail[5] = (unsigned char)((dl_time >> 8) & 0xFF);
+    tail[6] = (unsigned char)(dl_date & 0xFF);
+    tail[7] = (unsigned char)((dl_date >> 8) & 0xFF);
+    send_packet(T_CLOSE, 0, tail, 8);
+    if (dl_handle >= 0)
+        fx_close(dl_handle);
+    dl_handle = -1;
+    dl_active = 0;
+    dl_wait = 1;                            /* its ACK is still to come      */
+    status_done("sent a file");
+}
+
+static void dl_next(void)
+{
+    unsigned got;
+
+    if (!dl_active)
+        return;
+    if (dl_handle < 0) {
+        dl_finish();                            /* missing/unopenable file  */
+        return;
+    }
+    got = fx_read(dl_handle, fbuf, CHUNK);
+    if (got == 0) {
+        dl_finish();
+        return;
+    }
+    dl_crc = crc32_upd(dl_crc, fbuf, got);
+    dl_total += got;
+    send_packet(T_DATA, dl_seq++, fbuf, got);
+    dl_wait = 1;                            /* one ACK per DATA             */
+    st_ms = GetTickCount();
+    status_step(dl_total, 0);                   /* count up: size unknown   */
+}
+
+/* Start a download: ACK, open, and send the first packet.  A file that cannot
+ * be opened still ends with a CLOSE carrying a zero CRC, which host.py reads as
+ * an empty file -- exactly what XC.COM's serve_get() does for a missing one. */
+static void dl_start(const char *name, unsigned char seq)
+{
+    unsigned dummy_date = 0, dummy_time = 0;
+
+    if (dl_active)                              /* one transfer at a time   */
+        return;
+    dl_seq = 0;
+    dl_wait = 0;
+    dl_total = 0;
+    dl_crc = 0;
+    dl_time = dl_date = 0;
+    dl_handle = fx_open_read(name);
+    if (dl_handle >= 0) {
+        fx_getftime(dl_handle, &dummy_date, &dummy_time);
+        dl_date = dummy_date;
+        dl_time = dummy_time;
+    }
+    send_ack(seq, 0, 0);
+    dl_active = 1;
+    st_ms = GetTickCount();
+    status_start("sending a file", 0);
+    dl_next();
+}
+
+/* --- T_LIST: one ENTRY packet per incoming ACK --------------------------
+ *
+ * A directory listing cannot be a `while` loop here either: each ENTRY is an
+ * ACKed packet, and blocking until the host answers would stop Windows from
+ * scheduling anything else.  So the cursor stays open across returns and one
+ * step is taken per ACK -- the same shape as the download above.
+ */
+
+static void ls_next(void)
+{
+    fxent_t ent;
+    unsigned char buf[32];
+    unsigned char *p;
+    unsigned i, n;
+
+    if (!ls_active)
+        return;
+    if (!fx_dir_next(&ent)) {
+        /* end of listing: CLOSE is the terminator host.Link.list_dir expects */
+        send_packet(T_CLOSE, 0, 0, 0);
+        fx_dir_close();
+        ls_active = 0;
+        ls_wait = 1;                        /* its ACK is still to come      */
+        status_done("listed a directory");
+        return;
+    }
+    p = buf;
+    *p++ = ent.attr;
+    *p++ = (unsigned char)(ent.size & 0xFF);
+    *p++ = (unsigned char)((ent.size >> 8) & 0xFF);
+    *p++ = (unsigned char)((ent.size >> 16) & 0xFF);
+    *p++ = (unsigned char)((ent.size >> 24) & 0xFF);
+    *p++ = (unsigned char)(ent.dtime & 0xFF);
+    *p++ = (unsigned char)((ent.dtime >> 8) & 0xFF);
+    *p++ = (unsigned char)(ent.ddate & 0xFF);
+    *p++ = (unsigned char)((ent.ddate >> 8) & 0xFF);
+    for (i = 0; i < 12 && ent.name[i]; i++)
+        *p++ = (unsigned char)ent.name[i];
+    n = (unsigned)(p - buf);            /* 9 + name length, no terminator    */
+    send_packet(T_ENTRY, 0, buf, n);
+    ls_wait = 1;                            /* one ACK per ENTRY            */
+    st_ms = GetTickCount();
+}
+
+/* ------------------------------------------------------------------------- */
 
 /* ------------------------------------------------------------------------- */
 /* Packet dispatch — same numbers, same payloads.                            */
 /* ------------------------------------------------------------------------- */
 
 static char infobuf[STATUS_LINES * STATUS_LINE_MAX + 128];
+
+/* T_EXEC capture buffer.  Static because stream_start() needs the bytes to stay
+ * valid until the host ACKs the T_EOF, and because a Win16 small-model build
+ * must not allocate.  8 KB is enough for a directory listing or a TYPE. */
+static unsigned char execbuf[EXEC_MAX];
 
 static void handle_packet(unsigned n)
 {
@@ -756,6 +1293,256 @@ static void handle_packet(unsigned n)
     unsigned char ver;
 
     switch (type) {
+    /* ---------------------------------------------------------------- */
+    /* Upload: T_OPEN creates and registers, T_DATA appends, T_CLOSE      */
+    /* verifies the whole-file CRC-32 and applies the v1 timestamp.       */
+    /* Same payloads and same status bytes as XC.COM's handler so host.py */
+    /* cannot tell the two agents apart.                                 */
+    /* ---------------------------------------------------------------- */
+    case T_OPEN: {
+        rec_t *r;
+        int i;
+
+        path_resolve(d, dlen);
+        for (i = 0; i < MAX_REC; i++)
+            if (!recs[i].used)
+                break;
+        if (i == MAX_REC) {                 /* table full: refuse loudly     */
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        r = &recs[i];
+        r->handle = fx_open_write(namebuf);
+        r->crc = 0;
+        r->bytes = 0;
+        r->used = 1;
+        if (r->handle < 0) {
+            r->used = 0;
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        status_start("receiving a file", 0);
+        send_ack(seq, 0, 0);
+        break;
+    }
+
+    case T_DATA: {
+        rec_t *r = cur_rec();
+        unsigned put;
+
+        if (!r) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        put = fx_write(r->handle, d, dlen);
+        if (put != dlen) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        r->crc = crc32_upd(r->crc, d, dlen);
+        r->bytes += dlen;
+        status_step(r->bytes, 0);       /* count up; the size is unknown     */
+        send_ack(seq, 0, 0);
+        break;
+    }
+
+    case T_CLOSE: {
+        rec_t *r = cur_rec();
+        unsigned char st = 1;
+
+        if (r) {
+            if (dlen >= 4) {
+                unsigned long want = ((unsigned long)d[0] << 24)
+                                   | ((unsigned long)d[1] << 16)
+                                   | ((unsigned long)d[2] << 8)
+                                   | (unsigned long)d[3];
+                st = (want == r->crc) ? 0 : 1;
+            } else {
+                st = 0;
+            }
+            if (dlen >= 8 && r->handle >= 0) {
+                /* v1 extended CLOSE: time(2 LE) date(2 LE) after the CRC, so
+                 * an uploaded file keeps the host's timestamp on the target. */
+                unsigned t  = (unsigned)d[4] | ((unsigned)d[5] << 8);
+                unsigned dt = (unsigned)d[6] | ((unsigned)d[7] << 8);
+                fx_setftime(r->handle, dt, t);
+            }
+            rec_release(r);
+        }
+        status_done(st ? "upload CRC mismatch" : "received a file");
+        send_ack(seq, &st, 1);
+        break;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Download and listing: both ACK first and then advance one packet   */
+    /* per incoming ACK (see wire_ack()).                                 */
+    /* ---------------------------------------------------------------- */
+    case T_GET:
+        dl_start(path_resolve(d, dlen), seq);
+        break;
+
+    case T_LIST:
+        if (ls_active) {                    /* one listing at a time         */
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        send_ack(seq, 0, 0);
+        if (fx_dir_open(path_resolve(d, dlen)) < 0) {
+            /* A directory DOS cannot open still gets a proper terminator, so
+             * the host sees "empty" rather than a timeout. */
+            send_packet(T_CLOSE, 0, 0, 0);
+            break;
+        }
+        ls_active = 1;
+        ls_wait = 0;
+        st_ms = GetTickCount();
+        status_start("listing a directory", ACT_NONE);
+        ls_next();
+        break;
+
+    /* ---------------------------------------------------------------- */
+    /* Ranged I/O: the pair mountfs.py is built on.                       */
+    /* ---------------------------------------------------------------- */
+    case T_PREAD: {
+        unsigned long off;
+        unsigned want, got;
+        int h;
+
+        if (dlen < 6) {
+            send_ack(seq, 0, 0);
+            break;
+        }
+        off  = (unsigned long)d[0] | ((unsigned long)d[1] << 8)
+             | ((unsigned long)d[2] << 16) | ((unsigned long)d[3] << 24);
+        want = (unsigned)d[4] | ((unsigned)d[5] << 8);
+        if (want > CHUNK)
+            want = CHUNK;
+        h = fx_open_read(path_resolve(d + 6, dlen - 6));
+        if (h < 0) {                        /* missing file reads as empty   */
+            send_ack(seq, 0, 0);
+            break;
+        }
+        if (fx_seek(h, off) < 0) {
+            fx_close(h);
+            send_ack(seq, 0, 0);
+            break;
+        }
+        got = fx_read(h, fbuf, want);
+        fx_close(h);
+        send_ack(seq, fbuf, got);
+        break;
+    }
+
+    case T_PWRITE: {
+        unsigned long off;
+        unsigned i = 4, bn;
+        const unsigned char *bytes;
+        unsigned char st = 1;
+        int h;
+
+        if (dlen < 6) {
+            send_ack(seq, 0, 0);
+            break;
+        }
+        off = (unsigned long)d[0] | ((unsigned long)d[1] << 8)
+            | ((unsigned long)d[2] << 16) | ((unsigned long)d[3] << 24);
+        while (i < dlen && d[i])            /* the name ends at the NUL      */
+            i++;
+        path_resolve(d + 4, i - 4);
+        bn = (i < dlen) ? (dlen - (i + 1)) : 0;
+        bytes = d + ((i < dlen) ? i + 1 : dlen);
+        h = fx_open_rw(namebuf, 1);         /* create when missing           */
+        if (h >= 0) {
+            if (fx_seek(h, off) >= 0) {
+                if (bn == 0) {
+                    /* zero-length write: truncate here (host.py's
+                     * truncate()/create_empty() rely on it) */
+                    if (fx_truncate(h, off) == 0)
+                        st = 0;
+                } else if (fx_write(h, bytes, bn) == bn) {
+                    st = 0;
+                }
+            }
+            fx_close(h);
+        }
+        send_ack(seq, &st, 1);
+        break;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* Small name operations: 1-byte status, like xc.c.                   */
+    /* ---------------------------------------------------------------- */
+    case T_MKDIR: {
+        unsigned char st = (unsigned char)(fx_mkdir(path_resolve(d, dlen)) == 0
+                                           ? 0 : 1);
+        send_ack(seq, &st, 1);
+        break;
+    }
+    case T_RMD: {
+        unsigned char st = (unsigned char)(fx_rmdir(path_resolve(d, dlen)) == 0
+                                           ? 0 : 1);
+        send_ack(seq, &st, 1);
+        break;
+    }
+    case T_DEL: {
+        unsigned char st = (unsigned char)(fx_delete(path_resolve(d, dlen)) == 0
+                                           ? 0 : 1);
+        send_ack(seq, &st, 1);
+        break;
+    }
+    case T_REN: {
+        char oldbuf[80];
+        unsigned i = 0, k = 0;
+        unsigned char st = 1;
+
+        while (i < dlen && d[i])            /* payload: old NUL new          */
+            i++;
+        if (i < dlen) {
+            /* Both names need resolving, but path_resolve() returns one shared
+             * buffer, so the first result is copied out before the second. */
+            const char *first = path_resolve(d, i);
+            while (first[k] && k + 1 < sizeof oldbuf) {
+                oldbuf[k] = first[k];
+                k++;
+            }
+            oldbuf[k] = 0;
+            path_resolve(d + i + 1, dlen - (i + 1));
+            if (fx_rename(oldbuf, namebuf) == 0)
+                st = 0;
+        }
+        send_ack(seq, &st, 1);
+        break;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* T_MSG / T_RAW: there is no DOS screen under Windows, so the text    */
+    /* goes to the status window's activity line.  ACKing (rather than     */
+    /* NAKing) is what makes host.py's transfer summary quiet instead of   */
+    /* silently swallowed.                                                 */
+    /* ---------------------------------------------------------------- */
+    case T_MSG:
+    case T_RAW: {
+        char msg[STATUS_LINE_MAX];
+        unsigned i, n = dlen;
+
+        if (n > sizeof msg - 1)
+            n = (unsigned)sizeof msg - 1;
+        for (i = 0; i < n; i++) {
+            unsigned char c = d[i];
+            msg[i] = (c == '\r' || c == '\n' || c < 32) ? ' ' : (char)c;
+        }
+        while (n > 0 && msg[n - 1] == ' ')
+            n--;
+        msg[n] = 0;
+        if (n) {
+            status_start(msg, ACT_NONE);
+            status_done(msg);
+        }
+        send_ack(seq, 0, 0);
+        break;
+    }
+
     case T_VERSION:
         ver = WINX_VERSION;
         send_ack(seq, &ver, 1);
@@ -885,6 +1672,154 @@ static void handle_packet(unsigned n)
         break;
     }
 
+    /* ---------------------------------------------------------------- */
+    /* T_EXEC: run a command and stream its output.                       */
+    /*                                                                    */
+    /* WHY THIS IS NOT `system()`                                         */
+    /* --------------------------                                         */
+    /* It was, and it returned -1 every time with a valid COMSPEC in the   */
+    /* environment -- measured on the QEMU bench with a six-line probe     */
+    /* program: `system_rc=-1`, `sys1_open=-1` (the redirect never ran).    */
+    /* Win16 has no spawn at all; Watcom's `system()` is a stub there.     */
+    /* WinExec() is the real Win16 call (win16.h:772) and returns an        */
+    /* instance handle -- 8030 on the bench, i.e. success.                  */
+    /*                                                                    */
+    /* WinExec cannot wait, and it gives no exit code, so the work is       */
+    /* handed to a two-line batch file:                                    */
+    /*                                                                    */
+    /*     @ECHO OFF                                                       */
+    /*     <command> > WINX$$.TMP                                          */
+    /*     ECHO %ERRORLEVEL%> WINX$$.RC                                    */
+    /*                                                                    */
+    /* COMMAND.COM expands %ERRORLEVEL% when it reads the NEXT line, so the */
+    /* exit code is the one the command above just set (putting both on one */
+    /* line with `&` would expand it too early).  The agent then polls for  */
+    /* WINX$$.RC -- that file *is* "the child finished" -- while pumping the */
+    /* message loop and the serial line, so the host keeps getting ACKs and  */
+    /* Windows keeps running.  A command that never returns is bounded by a  */
+    /* timeout and reported as exit code 1 with whatever output exists.      */
+    /*                                                                    */
+    /* The capture is copied into one static buffer (EXEC_MAX) so it stays   */
+    /* valid until the host ACKs the T_EOF, and so the scratch files can be  */
+    /* deleted before the transfer starts.                                   */
+    /* ---------------------------------------------------------------- */
+    case T_EXEC: {
+        char cmd[128];
+        char full[300];
+        char *p = full;
+        const char *s;
+        char *cs;
+        unsigned i, got;
+        unsigned long total = 0, deadline;
+        int rc = 1, h, done;
+
+        for (i = 0; i < dlen && i + 1 < sizeof cmd && d[i] != 0; i++)
+            cmd[i] = (char)d[i];
+        cmd[i] = 0;
+        if (cmd[0] == 0) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        send_ack(seq, 0, 0);            /* accepted, before the blocking work */
+        tx_drain();
+
+        /* Write the batch file.  CRLF: COMMAND.COM needs them. */
+        h = fx_open_write(EXEC_BAT);
+        if (h < 0) {
+            st_status = (unsigned)(rc & 0x7FFF);
+            stream_start(execbuf, 0);
+            break;
+        }
+        for (s = "@ECHO OFF\r\n"; *s; )
+            fx_write(h, s, 1), s++;
+        for (s = cmd; *s; )
+            fx_write(h, s, 1), s++;
+        for (s = " > " EXEC_TMP "\r\nECHO %ERRORLEVEL%>" EXEC_RC "\r\n"; *s; )
+            fx_write(h, s, 1), s++;
+        fx_close(h);
+        fx_delete(EXEC_RC);
+
+        /* Run it: "<COMSPEC> /C WINX$$.BAT".  COMSPEC is what Windows itself
+         * uses; falling back to COMMAND.COM keeps a bare DOS box working. */
+        cs = getenv("COMSPEC");
+        if (cs == 0 || cs[0] == 0)
+            cs = "COMMAND.COM";
+        for (s = cs; *s && p - full < (int)sizeof full - 40; )
+            *p++ = *s++;
+        for (s = " /C " EXEC_BAT; *s && p - full < (int)sizeof full - 1; )
+            *p++ = *s++;
+        *p = 0;
+
+        status_start("running a command", ACT_NONE);
+        if (WinExec(full, SW_HIDE) < 32) {
+            rc = 1;                             /* could not even start it   */
+        } else {
+            rc = 0;
+            deadline = GetTickCount() + EXEC_TIMEOUT_MS;
+            for (;;) {
+                h = fx_open_read(EXEC_RC);
+                if (h >= 0) {
+                    /* the child finished and left its exit code */
+                    char b[12];
+                    unsigned k = 0, v = 0;
+
+                    got = fx_read(h, b, sizeof b - 1);
+                    fx_close(h);
+                    b[got < sizeof b ? got : 0] = 0;
+                    while (k < got && b[k] >= '0' && b[k] <= '9')
+                        v = v * 10 + (unsigned)(b[k++] - '0');
+                    rc = (int)v;
+                    break;
+                }
+                if ((long)(GetTickCount() - deadline) >= 0) {
+                    rc = 1;                     /* timed out: report failure */
+                    break;
+                }
+                /* Keep Windows and the host alive while the child runs. */
+                if ((unsigned long)(GetTickCount() - st_ms) > 1000UL)
+                    keepalive();
+                tx_drain();
+                rx_poll();
+                {
+                    MSG m;
+                    while (PeekMessage(&m, 0, 0, 0, PM_REMOVE)) {
+                        TranslateMessage(&m);
+                        DispatchMessage(&m);
+                    }
+                }
+            }
+        }
+
+        /* Read the capture back, bounded by EXEC_MAX. */
+        done = 0;
+        h = fx_open_read(EXEC_TMP);
+        if (h >= 0) {
+            while (total < EXEC_MAX) {
+                unsigned want = (unsigned)(EXEC_MAX - total);
+
+                if (want > CHUNK)
+                    want = CHUNK;
+                got = fx_read(h, execbuf + total, want);
+                if (got == 0)
+                    break;
+                total += got;
+            }
+            fx_close(h);
+            if (total >= EXEC_MAX)
+                done = 1;
+        }
+        fx_delete(EXEC_TMP);
+        fx_delete(EXEC_BAT);
+        fx_delete(EXEC_RC);
+        status_done("ran a command");
+
+        st_status = (unsigned)(rc & 0x7FFF);    /* bit 15 = "truncated"      */
+        if (done)
+            st_status |= 0x8000;
+        stream_start(execbuf, total);
+        break;
+    }
+
     case T_QUIT:
         send_ack(seq, 0, 0);
         tx_drain();
@@ -932,8 +1867,6 @@ static unsigned long st_activity_done;   /* units done (bytes/rows)          */
 static unsigned long st_activity_total;  /* units expected                   */
 static unsigned long st_activity_ms;     /* when the activity started        */
 static unsigned char st_activity_live;   /* 1 while something is running     */
-
-#define ACT_NONE 0xFFFFUL                /* "no progress bar for this one"   */
 
 /* A host is "connected" if we heard from it recently.  The host paces every
  * exchange, so silence for a couple of seconds means nobody is driving. */
@@ -1097,13 +2030,19 @@ static int status_line(unsigned which, char *out)
         }
         break;
 
-    case 4:                                     /* counters                  */
+    case 4:                                     /* counters + capabilities   */
         p = put_str(p, "Packets in ");
         p = put_ul(p, st_rx_packets, 1, '0');
         p = put_str(p, "  out ");
         p = put_ul(p, st_tx_packets, 1, '0');
         p = put_str(p, "  bad CRC ");
         p = put_ul(p, st_crc_errors, 1, '0');
+        /* Which request types this build answers, so a host (or an operator
+         * reading `host.py info`) can tell a file-capable WINX from the old
+         * four-type one without probing it.  23/24/25 are deliberately not
+         * implemented -- TSR, raw sectors and reboot belong to XC.COM. */
+        p = put_str(p, "  caps ");
+        p = put_str(p, "1-17,20-22");
         break;
 
     case 5:                                     /* volume                    */
@@ -1243,8 +2182,17 @@ WINX_WNDPROC StatusProc(HWND hWnd, unsigned msg,
     case WM_TIMER: {
         /* The same text the window shows goes to WINX.DAT: on a machine with no
          * monitor that is the only way to get it, and during development it is
-         * an exact oracle for what the window is asked to draw. */
-        int fh = _lcreat("WINX.DAT", 0);
+         * an exact oracle for what the window is asked to draw.
+         *
+         * BUT NOT WHILE BYTES ARE STREAMING.  This is a polling agent on a real
+         * 8086: a disk write takes milliseconds, the 16550 holds 16 bytes
+         * (~2.8 ms at 57600), and anything Windows does between two polls
+         * overruns the FIFO.  Measured on the Pocket8086: an upload at 57600
+         * accumulated 82 bad-CRC frames and stalled, because the timer wrote
+         * this file once a second for the whole transfer.  So the file is
+         * skipped while an upload/download/listing is running and refreshed as
+         * soon as it finishes. */
+        int fh = (dl_active || ls_active) ? -1 : _lcreat("WINX.DAT", 0);
         if (fh >= 0) {
             char line[STATUS_LINE_MAX];
             int  i;
@@ -1256,7 +2204,11 @@ WINX_WNDPROC StatusProc(HWND hWnd, unsigned msg,
             _lclose(fh);
         }
         st_uptime_ms += 1000UL;          /* the timer is set to one second    */
-        if (v_hwnd)
+        /* Skip the repaint while bytes are streaming, for the same reason as
+         * the WINX.DAT write above: GDI text drawing on an 8086 takes far
+         * longer than the 16-byte UART FIFO can hold, and the receive side then
+         * overruns.  The window is refreshed the moment the transfer ends. */
+        if (v_hwnd && !dl_active && !ls_active)
             InvalidateRect(hWnd, 0, FALSE);
         return 0;
     }
@@ -1297,7 +2249,6 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
                                          * handed to GDI                       */
 
     (void)hPrev;
-    (void)lpCmd;
 
     wc.style         = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc   = StatusProc;
@@ -1333,6 +2284,8 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
     ShowWindow(v_hwnd, nShow == SW_SHOWMINNOACTIVE ? nShow : SW_SHOWNORMAL);
     UpdateWindow(v_hwnd);
 
+    baud_from_cmdline(lpCmd);       /* `WIN WINX.EXE 9600`                 */
+    agent_dir_init();               /* relative paths resolve next to us  */
     uart_init();
     txn = txr = 0;
     rxn = 0;
@@ -1365,6 +2318,7 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
         port_flush();           /* Win32 build: push queued bytes to the port */
         rx_poll();
         stream_poll();
+        paced_poll();
     }
 
     if (timer)

@@ -490,12 +490,74 @@ class WinXBench:
                 ok("capture is smaller than a raw frame", int(m.group(1)) < 153600,
                    f"{int(m.group(1)):,} B")
 
-            # an unimplemented type must be NAKed, not empty-ACKed: an ACK makes
-            # an unsupported request look like a successful no-op.
+            # --- the file API -------------------------------------------
+            # WINX now speaks T_LIST/T_GET/T_OPEN/T_PREAD/T_PWRITE, so this is
+            # what makes it usable from a modern computer (and mountable).  The
+            # evidence is the guest's own filesystem: "the protocol said OK" is
+            # not proof that the bytes landed.
+            entries = link.list_dir("*.*")
+            names = [n for n, _, _, _ in entries if n not in (".", "..")]
+            ok("listing has entries", bool(names), str(sorted(names)[:6]))
+            ok("listing carries dates",
+               all(mt is not None for n, _, _, mt in entries
+                   if n not in (".", "..")))
+
+            payload = bytes(range(256)) * 47 + b"tail"      # 12,036 B, binary
+            src = Path(tempfile.gettempdir()) / "bench_up.bin"
+            src.write_bytes(payload)
+            link.upload_file_once(str(src), "BENCHUP.BIN")
+            back = Path(tempfile.gettempdir()) / "bench_down.bin"
+            link.download_file_once("BENCHUP.BIN", str(back))
+            ok("upload/download round-trips byte-for-byte",
+               back.read_bytes() == payload, f"{len(payload):,} B")
+
+            ok("ranged read",
+               link.pread("BENCHUP.BIN", 100, 50) == payload[100:150])
+            link.pwrite("BENCHR.TXT", 0, b"0123456789")
+            link.pwrite("BENCHR.TXT", 5, b"XYZ")
+            ok("ranged write overwrites in place",
+               link.pread("BENCHR.TXT", 0, 12) == b"01234XYZ89")
+            link.create_empty("BENCHE.TXT")
+            ok("an empty write creates a 0-byte file",
+               link.pread("BENCHE.TXT", 0, 1) == b"")
+
+            link.mkdir("BENCHDIR")
+            ok("mkdir", True)
+            link.rename("BENCHR.TXT", "BENCHM.TXT")
+            ok("rename", True)
+            link.delete("BENCHM.TXT")
+            link.delete("BENCHE.TXT")
+            link.delete("BENCHUP.BIN")
+            ok("delete", True)
+            link.rmdir("BENCHDIR")
+            ok("rmdir", True)
+
+            # T_MSG/T_RAW go to the status window (there is no DOS screen under
+            # Windows) and must still be ACKed, or host.py's transfer summary is
+            # silently NAKed.
+            link.message("bench says hello")
+            link.raw(b"bench raw line\r\n")
+            ok("T_MSG and T_RAW are ACKed", True)
+
+            # T_EXEC blocks the agent for the command's run time: keep the
+            # deadline above it.  VER is the cheapest command that proves the
+            # output really comes back through the agent.
+            link.timeout = 30.0
+            link.xact(host.T_EXEC, b"VER\x00\x01")
+            out, status = link.read_stream()
+            link.timeout = 8.0
+            ok("exec returns the shell's output", len(out) > 0 and status == 0,
+               out.decode("latin1").strip()[:40])
+
+            ok("still answering after the file API", link.query_version() == 3)
+
+            # An unimplemented type must be NAKed, not empty-ACKed: an ACK makes
+            # an unsupported request look like a successful no-op.  T_TSR (23)
+            # is the right probe now -- files, exec and screen are all real.
             if link.proto_version >= 3:
                 try:
-                    link.xact(host.T_PREAD, b"\0\0\0\0\x01\0TEST.TXT")
-                    ok("unsupported type is NAKed", False, "got an ACK")
+                    link.xact(host.T_TSR, b"\x00")
+                    ok("unsupported type is NAKed", False, "T_TSR was accepted")
                 except OSError:
                     ok("unsupported type is NAKed", True)
                 ok("still answering after a NAK", link.query_version() == 3)

@@ -309,3 +309,130 @@ Verified: `make WINX.EXE` and `make winx32` both warning-free; `winx_bench.py
 check` 12/12 (QEMU, WfWg 3.11); `winx32_wine.py check` 11/11 (Wine 11.22); capture
 decodes to a correct 1024x768 PNG; `test_com.py` ALL TESTS PASS (XFER.COM
 sha256 unchanged); `xc_e2e.py` 31 passed, 0 failed.
+
+## 2026-11-30 15:38 — WINX gets the file API: upload, download, dir, edit, mount
+
+The Win16 agent answered four packet types (`T_VERSION`, `T_INFO`, `T_SCREEN`,
+`T_QUIT`) and NAKed everything else, so a Windows 3.x machine could be *seen*
+over the serial line but not *used*.  It now speaks the whole frozen protocol
+except the three types that make no sense for a Windows application (TSR, raw
+sectors, reboot), and `host.py`/`mountfs.py` drive it unchanged.
+
+| | before | after |
+|---|---|---|
+| upload / download | NAK | `T_OPEN`/`T_DATA`/`T_CLOSE`, `T_GET` |
+| listing | NAK | `T_LIST`/`T_ENTRY` |
+| edit in place | NAK | `T_PREAD`/`T_PWRITE` |
+| create/rename/delete | NAK | `T_MKDIR`/`T_RMD`/`T_REN`/`T_DEL` |
+| run a command | NAK | `T_EXEC` |
+| mount | impossible | `tools/winx_mount.py` |
+| CAPS line | — | `caps 1-17,20-22` in the status window and `T_INFO` |
+
+### The seam
+
+The disk became a second platform seam next to the serial port: `xcfiles.h`
+declares a neutral file API, `xcfiles_win16.c` implements it with `_dos_open`/
+`_dos_findfirst`/`_dos_getftime`, `xcfiles_win32.c` with `CreateFileA`/
+`FindFirstFileA`/`FileTimeToDosDateTime`.  `winx.c` therefore has **no** `#ifdef`
+around any file code -- it does not know which backend is linked, exactly as it
+does not know which serial backend is linked.
+
+Binary mode matters and cost a measurement: the Win16 opens pass the Watcom
+`honour=1` flag (0x8000) or DOS text mode strips every CR from a downloaded
+text file (the bug documented in `xc_exec.c`).
+
+### Three bugs that only a real transfer could find
+
+1. **Deafness (the Phase-1 blocker).** `keepalive()` kept a *count* of
+   outstanding pings and `wire_ack()` consumed any empty `0x10`.  `T_ACK` is
+   0x10 and so is `T_VERSION`, so after a capture the agent swallowed every
+   version query: measured on the Pocket8086, 200 in a row ignored, answering
+   only after ~111 empty ACKs were pushed at it.  Keepalives now carry a
+   sequence number chosen by the agent and only an ACK echoing one of those is
+   consumed.
+2. **Upload corruption, 12,036 B becoming 24,072 B.**  The host ACKs the
+   *terminal* `T_CLOSE` of a listing or download too, and that ACK arrived when
+   nothing was "active" -- so it was dispatched as a `T_VERSION` request and the
+   reply landed in front of the next `T_OPEN` ACK.  The host retried, the agent
+   re-opened and truncated under a second record, and the upload doubled.
+   `dl_wait`/`ls_wait` now record "a frame is out and its ACK is still owed".
+3. **A capture that was still capturing.**  The capture loop never read the
+   UART, so keepalive ACKs queued until it returned; anything whose ring entry
+   had gone was then dispatched as a real request.  The loop now drains the
+   transmitter and polls the receiver per band, and only pings when the wire has
+   been quiet for >1 s (a fast capture sends none at all).
+
+### T_EXEC is `WinExec`, not `system()`
+
+`system()` returns -1 in Win16 with a valid `COMSPEC` in the environment --
+measured with a six-line probe program on the QEMU bench (`system_rc=-1`,
+`sys1_open=-1`: the redirect never ran).  Win16 has no spawn and Watcom's
+`system()` is a stub.  So `T_EXEC` writes a two-line batch file, launches
+`<COMSPEC> /C WINX$$.BAT` with `WinExec()`, and polls for the `WINX$$.RC` file
+the batch's `ECHO %ERRORLEVEL%>` writes -- that file *is* "the child finished" --
+while pumping the message loop and the serial line.  A command that never
+returns is bounded at 60 s.  `%ERRORLEVEL%` has to be on its own line: COMMAND.COM
+expands it when it reads the *next* line, so `cmd & echo %ERRORLEVEL%` on one
+line would report the previous command's code.
+
+### Paths
+
+The host sends relative paths (`README.TXT`), and they must land next to the
+agent, not in `C:\WINDOWS`.  The first attempt prefixed the module directory
+onto every relative path; that truncated to nothing under Wine (`Z:\home\...`,
+where the module path exceeds any 80-byte buffer) and every open failed.  The
+agent now `chdir()`s to its own directory once at start-up and passes relative
+paths through untouched -- no buffer, no truncation, and `T_EXEC`'s commands run
+there too.
+
+### Host-side fixes found along the way
+
+- `host.py exec --timeout` was parsed and then ignored (a dead `pass` stub); a
+  command slower than the link's 3 s default failed.  It now sets the deadline.
+- `tools/winx32_wine.py`'s pty transport returned empty after a *single* 100 ms
+  poll instead of waiting out its timeout, so every slow reply looked like a
+  dead link.  It now loops until the deadline, like `host.SerialTransport`.
+
+### Verified
+
+- `tools/winx_bench.py check` — **24 checks** on WfWg 3.11 in QEMU, including
+  upload/download round-trip against the guest's own disk, ranged I/O, all four
+  name operations, `T_MSG`/`T_RAW`, and `exec` (`VER` → `MS-DOS Version 6.22`).
+- `tools/winx32_wine.py check` — **24 checks** on Wine 11.22.
+- A real FUSE mount (`fusermount`, `cp` in/out, `cat`, `mv`, `rm`, `mkdir`,
+  `rmdir`) against the Wine bench: all pass.
+- Three captures and three execs in a row leave `query_version()` at 3.
+- `test_com.py` ALL TESTS PASS, `XFER.COM` sha256 unchanged
+  (`9488ec34…`), `xc_e2e.py` 31 passed / 0 failed.
+- New `WINX.EXE` (21,956 B) uploaded to the Pocket8086 via XC.COM and read back:
+  sha256 `8c0c5358…` identical on both ends.
+
+### 57600 is too fast for this agent on a real 8086
+
+Uploading the new `WINX.EXE` to the Pocket8086 (Windows 3.00 real mode) ran at
+**42 B/s instead of 2.5 KB/s**, with the agent reporting `bad CRC 82`.  The cause
+is arithmetic, not a bug in the framing: at 57600 a byte arrives every 174 us, so
+the 16550's 16-byte FIFO holds **2.8 ms** of slack, and this agent only polls
+when Windows schedules it.  One disk write or one window paint on an 8086 takes
+longer than 2.8 ms, the FIFO overruns, and the host retries the frame.  `XC.COM`
+does not suffer this because a DOS program polls in a tight loop.
+
+Three changes, in order of effect:
+
+1. **The line speed is now a command-line argument**: `WIN WINX.EXE 9600`.  At
+   9600 a byte takes 1.04 ms and the FIFO holds ~16 ms, which is more than any
+   Windows interruption here.  No argument keeps 57600, so existing shortcuts are
+   unchanged.
+2. The once-a-second `WINX.DAT` write and the repaint are **skipped while a
+   transfer is running** (a disk write or a GDI text draw is exactly the
+   interruption that overruns the FIFO).
+3. `rx_poll()` drains up to **512** bytes per call instead of 128.
+
+Also fixed on the way: the capture sent one keepalive per band, and a 640x480
+capture on the 8086 produced more keepalives than the 16-entry sequence ring
+could name — the excess ACKs matched nothing and were dispatched as `T_VERSION`
+requests, so `screen` failed with "timeout/garbage" while the agent stayed
+healthy.  `keepalive()` now refuses to queue more pings than the ring can name
+(which also self-limits if the host stops ACKing), the ring is 32 entries, and a
+ping updates `st_ms` so the "only if the wire has been quiet for >1 s" test
+actually fires.

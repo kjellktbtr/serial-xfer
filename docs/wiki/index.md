@@ -38,6 +38,7 @@ Update this file whenever a wiki page is created or significantly changed.
 - [8086-fidelity.md](8086-fidelity.md) — what `cputype=8086_prefetch` and the map-based check really prove
 
 ### Decisions
+- [winx-file-api.md](winx-file-api.md) — WINX's file API: the `xcfiles.h` disk seam, the three paced state machines, the ACK-accounting rule that fixed deafness and upload corruption, `WinExec`-based `T_EXEC`, the chdir path rule, and mounting
 - [protocol-versioning.md](protocol-versioning.md) — Why T_VERSION=16 handshake instead of a hard protocol break; design rationale
 - [winx-two-builds.md](winx-two-builds.md) — WINX built twice: `xcserial.h` seam, `in`/`out` vs `CreateFile`+`COMMTIMEOUTS`, why Win16 COMM/INT 21h cannot poll, the MinGW-vs-Watcom build, Wine bench gotchas
 - [xc-tsr.md](xc-tsr.md) — Resident mode: design, measured failure, verdict (not supported in v1), fix path
