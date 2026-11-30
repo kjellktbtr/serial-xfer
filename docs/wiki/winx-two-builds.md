@@ -148,3 +148,63 @@ Windows boot, so it is the one to use while changing protocol code.
    then sees a buffer that does not end in the delimiter and reports
    "timeout/garbage while reading an agent stream". The bench's transport keeps a
    read buffer.
+
+## A Win16 EXE must fit in one DGROUP segment
+
+The Win16 build carries a constraint the Win32 one does not, and it is the one
+that decides whether the agent starts at all on the machine it was written for.
+
+A Win16 application's **near data is a single segment** (`DGROUP`). Windows must
+allocate that whole segment, plus the stack, before it runs a single instruction.
+If it cannot, it refuses to start the application and shows
+
+> Insufficient memory to run this application; close one or more Windows
+> applications and try again.
+
+which reads like "the machine is out of RAM" but is really "this EXE wants more
+*contiguous near data* than is free". Measured on the Pocket8086 (Windows 3.00
+real mode, 1 MB):
+
+| `WINX.EXE` | `Memory size:` from the map | Starts? |
+|---|---|---|
+| 50f66e4 (11,730 B) | 50,021 B | yes |
+| a7dc395 (22,670 B, whole file API) | 69,707 B | **no — the dialog** |
+| DGROUP fix (23,076 B) | **44,427 B** | expected yes |
+
+The file API added 19,686 bytes of DGROUP, and 17,428 of them were one static:
+`bandbuf`, the capture band buffer, sized `SHOT_HDR + SHOT_SRC_MAX *
+SHOT_BAND_ROWS + 1024` = 20 + 4096x4 + 1024 for the widest **24 bpp** row any
+bench produces. On the Pocket — 640x480 at **4 bpp** — a band needs a few
+hundred bytes.
+
+### The rule
+
+**Check `Memory size:` after adding any static array.**
+
+```bash
+# the map is what the loader will honour; the map file is the only place it says so
+wcl ... -fm=winx.map ... && grep "Memory size" winx.map
+```
+
+`-fm=` is not part of the normal build; add it when the number might have moved.
+
+### What the fix looks like
+
+- `bandbuf` and `execbuf` (8 KB, `T_EXEC` capture) come from the **global heap**
+  (`GlobalAlloc`/`GlobalLock`) — far memory, outside DGROUP. The band buffer is
+  allocated per capture and freed on every exit path, including the failure ones.
+- `GetDIBits()` already wants a far pointer, so moving `bandbuf` changed nothing
+  about the capture code's shape.
+- `T_EXEC` stages through the existing near `fbuf` chunk buffer, because
+  `fx_read()` takes a near pointer in a small-model build.
+
+### The trap that makes this dangerous
+
+`rowbuf`/`pbbuf`/`palbuf` (4,928 B) were moved to the heap too, and that is
+**wrong**: `pb_pack()` takes `const unsigned char *` (near). Watcom accepts a far
+argument for a near parameter **without a warning**, generates code that reads
+the wrong segment, and the capture silently produces garbage. The declaration
+alone is not the seam — the *prototype* is. They are back to near statics.
+
+Same class of bug as `near strlen()` on a far pointer (`status_line()` returns a
+length instead of measuring one, for exactly this reason).

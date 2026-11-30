@@ -436,3 +436,43 @@ healthy.  `keepalive()` now refuses to queue more pings than the ring can name
 (which also self-limits if the host stops ACKing), the ring is 32 entries, and a
 ping updates `st_ms` so the "only if the wire has been quiet for >1 s" test
 actually fires.
+
+## 2026-11-30 17:37 — WINX.EXE fits again: DGROUP cut from 69,707 to 44,427 bytes
+
+The new `WINX.EXE` (a7dc395) would not start on the Pocket8086 — Windows 3.0
+showed *"Insufficient memory to run this application; close one or more Windows
+applications and try again"*, both from a `WIN WINX.EXE` prompt and directly
+from Program Manager, before any of our code ran.  The old 50f66e4 build started
+fine on the same machine.
+
+The number that decides this is in the map file, not in the dialog: a Win16
+program's near data is one segment (DGROUP) that the loader must allocate
+*whole*, plus the stack, or it refuses to start the application at all.
+
+| Build | Minimum memory (linker) | Starts on the Pocket |
+|---|---|---|
+| `50f66e4` | 50,021 B | yes |
+| `a7dc395` | 69,707 B | **no** |
+| this build | **44,427 B** | expected yes |
+
+The growth was this session's file API, and 17,428 bytes of it were a single
+static: `bandbuf`, the screen-capture band buffer, sized
+`SHOT_HDR + SHOT_SRC_MAX * SHOT_BAND_ROWS + 1024` = 20 + 4096x4 + 1024 for the
+widest 24 bpp row any bench produces.  On the Pocket (640x480, **4 bpp**) a band
+needs a few hundred bytes.  `execbuf` (8 KB, T_EXEC capture) was the second
+offender.
+
+Both now come from the **global heap** — far memory, outside DGROUP — and the
+capture band buffer is allocated only while a capture runs.  `GetDIBits()`
+already wants a far pointer, so no other code changed shape.  The small row
+buffers (`rowbuf`/`pbbuf`/`palbuf`, 4,928 B) stay near on purpose:
+`pb_pack()` takes near pointers, and casting a far pointer into a near parameter
+compiles silently in Watcom and then reads the wrong segment.
+
+`T_EXEC` stages through the existing near `fbuf` chunk buffer, because `fx_read()`
+is a near-pointer call in a small-model build.
+
+Verified: `tools/winx32_wine.py check` 24/24, `tools/winx_bench.py check` 24/24
+(WfWg 3.11, 24 bpp, capture 37,072 B decoded), `test_com.py` ALL TESTS PASS,
+`tests/xc_e2e.py` 31 passed / 0 failed.  `XFER.COM` and `XC.COM` sha256
+unchanged.  The real 8086 start is still to be confirmed by the operator.

@@ -793,8 +793,28 @@ static void rx_poll(void)
 
 static unsigned char near rowbuf[SHOT_MAX_BPL];
 static unsigned char near pbbuf[SHOT_MAX_BPL + 64];   /* PackBits worst +1/128 */
-static unsigned char near bandbuf[SHOT_HDR + SHOT_SRC_MAX * SHOT_BAND_ROWS + 1024];
 static unsigned char near palbuf[256 * 3];
+
+/* THE BAND BUFFER DOES NOT LIVE IN DGROUP.  (this is what "Insufficient memory
+ * to run this application" was about)
+ * ---------------------------------------------------------------------------
+ * A Win16 program's near data is one segment (DGROUP), and the loader refuses
+ * to start the application at all -- with that exact dialog, before any of our
+ * code runs -- when it cannot allocate that segment plus the stack.
+ *
+ * The linker says how much is needed, and it is the number that matters here:
+ *
+ *   WINX.EXE of 50f66e4 (runs on the Pocket8086)     50,021 bytes
+ *   WINX.EXE of a7dc395 (dialog instead of a window) 69,707 bytes
+ *
+ * The growth is this file's file API, and 17,428 bytes of it were this one
+ * buffer, sized for the widest 24 bpp row any bench produces -- while on the
+ * Pocket (640x480, 4 bpp) a band needs a few hundred.  So it goes to the global
+ * heap, allocated only while a capture runs: far memory, outside DGROUP, and
+ * nothing is held between captures.  GetDIBits() already wants a far pointer,
+ * so no other code changes shape. */
+static unsigned char FAR *bandbuf;       /* from the global heap, per capture  */
+static HGLOBAL            bandmem;
 
 static const char *shot_error;   /* why the last capture failed, for T_INFO   */
 
@@ -805,7 +825,7 @@ static unsigned long capture_to_file(void)
 {
     HDC          hdcScreen, hdcMem;
     HBITMAP      hbm, hbmOld;
-    BITMAPINFO  *bi;
+    BITMAPINFO FAR *bi;
     unsigned char FAR *bits;
     unsigned     w, h, bpp, sbpp, file_bpp, bpl, src_bpl, ncol, y, n, i;
     unsigned long raw_bytes, total = 0;
@@ -868,9 +888,29 @@ static unsigned long capture_to_file(void)
     hbmOld = SelectObject(hdcMem, hbm);
     BitBlt(hdcMem, 0, 0, w, h, hdcScreen, 0, 0, SRCCOPY);
 
+    /* The band buffer comes from the global heap, not DGROUP (see the comment
+     * at its declaration): the widest buffer any of our targets needs is
+     * 17 KB, and that is more than this application can afford in its own
+     * data segment on the machine with the least memory.  From here on every
+     * exit goes through the cleanup at the end of the function, which frees
+     * it. */
+    bandmem = GlobalAlloc(GMEM_MOVEABLE, SHOT_HDR
+                          + (unsigned long)(ncol ? ncol * 4 : 0)
+                          + (unsigned long)SHOT_SRC_MAX * SHOT_BAND_ROWS + 1024);
+    bandbuf = bandmem ? (unsigned char FAR *)GlobalLock(bandmem) : 0;
+    if (!bandbuf) {
+        shot_error = "out of memory";
+        SelectObject(hdcMem, hbmOld);
+        DeleteObject(hbm);
+        DeleteDC(hdcMem);
+        DeleteDC(hdcScreen);
+        if (bandmem) { GlobalFree(bandmem); bandmem = 0; }
+        return 0;
+    }
+
     /* header and colour table live in front of the pixels in the band buffer,
-     * so a band costs one GetDIBits call and no allocation */
-    bi = (BITMAPINFO *)bandbuf;
+     * so a band costs one GetDIBits call and no extra buffer */
+    bi = (BITMAPINFO FAR *)bandbuf;
     bits = bandbuf + sizeof(BITMAPINFOHEADER) + (ncol ? ncol * 4 : 0);
     bi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi->bmiHeader.biWidth = w;
@@ -925,7 +965,7 @@ static unsigned long capture_to_file(void)
         } else if (y == 0 && ncol) {
             /* GDI filled in the table it actually used: write it out, in the
              * file's R,G,B order */
-            unsigned char *p = (unsigned char *)bi->bmiColors;
+            unsigned char FAR *p = (unsigned char FAR *)bi->bmiColors;
             for (i = 0; i < ncol; i++) {
                 palbuf[i * 3 + 0] = p[i * 4 + 2];
                 palbuf[i * 3 + 1] = p[i * 4 + 1];
@@ -1005,6 +1045,10 @@ static unsigned long capture_to_file(void)
     DeleteObject(hbm);
     DeleteDC(hdcMem);
     DeleteDC(hdcScreen);
+    GlobalUnlock(bandmem);
+    GlobalFree(bandmem);
+    bandmem = 0;
+    bandbuf = 0;
     if (ok) {
         char msg[40];
         char *d = msg;
@@ -1279,10 +1323,25 @@ static void ls_next(void)
 
 static char infobuf[STATUS_LINES * STATUS_LINE_MAX + 128];
 
-/* T_EXEC capture buffer.  Static because stream_start() needs the bytes to stay
- * valid until the host ACKs the T_EOF, and because a Win16 small-model build
- * must not allocate.  8 KB is enough for a directory listing or a TYPE. */
-static unsigned char execbuf[EXEC_MAX];
+/* T_EXEC capture buffer.  stream_start() needs the bytes to stay valid until
+ * the host ACKs the T_EOF, so it is allocated once and kept -- freeing it when
+ * the stream ends would have to know which stream ended.  8 KB, and it lives on
+ * the global heap rather than in DGROUP: on the machine this has to run on,
+ * 8 KB of near data is the difference between a window and "Insufficient memory
+ * to run this application".  It is 8 KB of far memory, once. */
+static unsigned char FAR *execbuf;
+static HGLOBAL            execmem;
+
+/* Returns the T_EXEC buffer, or 0 if the machine has no 8 KB to spare. */
+static unsigned char FAR *execbuf_get(void)
+{
+    if (!execbuf) {
+        execmem = GlobalAlloc(GMEM_MOVEABLE, EXEC_MAX);
+        if (execmem)
+            execbuf = (unsigned char FAR *)GlobalLock(execmem);
+    }
+    return execbuf;
+}
 
 static void handle_packet(unsigned n)
 {
@@ -1723,6 +1782,12 @@ static void handle_packet(unsigned n)
         send_ack(seq, 0, 0);            /* accepted, before the blocking work */
         tx_drain();
 
+        if (!execbuf_get()) {           /* no 8 KB of far memory to spare    */
+            st_status = 1;
+            stream_start(execbuf, 0);
+            break;
+        }
+
         /* Write the batch file.  CRLF: COMMAND.COM needs them. */
         h = fx_open_write(EXEC_BAT);
         if (h < 0) {
@@ -1796,12 +1861,19 @@ static void handle_packet(unsigned n)
         if (h >= 0) {
             while (total < EXEC_MAX) {
                 unsigned want = (unsigned)(EXEC_MAX - total);
+                unsigned k;
 
                 if (want > CHUNK)
                     want = CHUNK;
-                got = fx_read(h, execbuf + total, want);
+                /* fx_read() takes a near pointer (this is a small-model build),
+                 * so the bytes land in fbuf and are copied out to the far
+                 * capture buffer.  fbuf is free here: a download and an exec
+                 * cannot be in flight at the same time. */
+                got = fx_read(h, fbuf, want);
                 if (got == 0)
                     break;
+                for (k = 0; k < got; k++)
+                    execbuf[total + k] = fbuf[k];
                 total += got;
             }
             fx_close(h);

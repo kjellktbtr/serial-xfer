@@ -89,3 +89,33 @@ sector imaging is `XC.COM`'s job.
       per directory; at 2.5 KB/s a deep `WINDOWS` tree is minutes.  A bulk
       "list N directories per request" packet would help, but it is a protocol
       change and the frozen types are full.
+
+## WINX.EXE must fit in one DGROUP segment (the "Insufficient memory" dialog)
+
+A Win16 application's near data is a single segment that Windows must allocate
+*whole*, plus the stack, or the application is refused before it runs — the
+dialog is "Insufficient memory to run this application", which looks like the
+machine is out of RAM but is really "this EXE wants more contiguous near data
+than is free".  The Pocket8086 build (a7dc395) needed 69,707 bytes and would not
+start; 50f66e4 needed 50,021 and did.
+
+`wlink -fm=<map>` prints it as **`Memory size:`**.  Check it after any change
+that adds a static array:
+
+```
+wcl ... -fm=winx.map ... && grep "Memory size" winx.map
+```
+
+- [x] Move the two large statics out of DGROUP: the capture band buffer
+      (17,428 B) and `execbuf` (8 KB) now come from the global heap, and the
+      band buffer only exists while a capture runs.  69,707 → 44,427 B.
+- [ ] Keep `rowbuf`/`pbbuf`/`palbuf` near: `pb_pack()` takes near pointers, and
+      a far pointer passed into a near parameter compiles **without a warning**
+      in Watcom and then reads the wrong segment at run time.  Any further
+      moving of buffers must change the signature, not just the declaration.
+- [ ] Add a `Memory size` ceiling to the build so this cannot regress silently.
+      Nothing in the build notices today; the first symptom is an operator
+      looking at a dialog on a machine with no monitor.
+- [ ] `execbuf` is 8 KB of far memory held for the life of the process.  It
+      could be freed at the end of the T_EOF ACK, which needs the stream state
+      to know *which* buffer ended.
