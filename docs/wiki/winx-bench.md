@@ -100,6 +100,40 @@ It is genuinely useful for the UI, though: a full `wine` + screenshot cycle is
 about 10 seconds against ~90 seconds for a QEMU boot. Every layout and font bug
 below was found this way and then confirmed on the real WfWg 3.11.
 
+### Can Wine give COM1 a virtual port, like QEMU does?
+
+**No — not for this agent.** Wine does have both halves of the feature, but they
+do not meet:
+
+- `HKLM\Software\Wine\Ports` maps `COM1` to any Unix device path, and that
+  works: `COM1 REG_SZ /tmp/wt2/ttyW` is accepted and applied.
+- Wine also traps privileged `in`/`out` so a DOS/Win16 program does not fault —
+  but the emulated 16550 is **not attached** to that device.
+
+Measured directly with a Win16 program that polls the same registers `rx_poll()`
+does:
+
+```text
+LSR single read: 0xFF      RBR single read: 0xFF
+IIR: 0xFF                  MCR after write 0x0B: 0xFF
+THRE(0x20) 1   DR(0x01) 1
+```
+
+Every read returns `0xFF`, including a register that had just been written
+(`in` never reads back `out`). With `DR` permanently set, `rx_poll()` "sees" a
+byte on every poll and consumes one constantly: the agent's `raw` counter rose
+from 208 384 to 489 472 in nine seconds (**≈31 000 bytes/s of pure garbage**)
+while a PTY was idle, and writing bytes into that PTY changed nothing about the
+rate. Real 16550 emulation would have shown `raw` flat while idle and a jump
+when data actually arrived.
+
+So on Wine the window and the whole protocol stack above the UART work, but the
+wire does not: `T_VERSION` gets no meaningful answer. Debugging a protocol
+problem there would be misleading. (Windows' own port API — `CreateFile("COM1")` and
+`WriteFile`/`ReadFile`, or `WRITE_PORT_UCHAR` — *is* routed by Wine; turning
+`inport()`/`outport()` into a compile-time choice is the fix, tracked in
+`improvements.md`.)
+
 Two things the Wine run taught that a screenshot alone cannot:
 
 - **`WINX.DAT`.** The agent rewrites this file every second with exactly the
