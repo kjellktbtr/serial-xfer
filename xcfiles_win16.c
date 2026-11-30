@@ -213,3 +213,41 @@ void fx_dir_close(void)
         v_dir_open = 0;
     }
 }
+
+/* --- the machine's clock -------------------------------------------------
+ *
+ * Win16 has no SetCurrentTime(): win16.h declares GetCurrentTime() and nothing
+ * that sets it.  DOS has both, and this file already talks to DOS for every
+ * file call, so the clock uses the same door:
+ *
+ *   INT 21h AH=2Bh  set date   CX=year  DH=month  DL=day   -> AL=0 ok, 0FFh bad
+ *   INT 21h AH=2Dh  set time   CH=hour  CL=min   DH=sec   -> AL=0 ok, 0FFh bad
+ *
+ * Watcom's _dos_setdate()/_dos_settime() wrap those and return the DOS error
+ * code, and their structs take the fields in decimal (year 1980..2099), so the
+ * translation from the wire's decimal bytes is direct.  DOS rejects an
+ * impossible date (02-30) and leaves the clock alone, which is the behaviour a
+ * caller wants -- the agent passes the refusal back instead of pretending.
+ */
+int fx_setclock(unsigned year, unsigned month, unsigned day,
+                unsigned hour, unsigned minute, unsigned second)
+{
+    struct dosdate_t d;
+    struct dostime_t t;
+    int st = 0;
+
+    d.year      = (unsigned short)year;     /* a 16-bit field, 1980..2099     */
+    d.month     = (unsigned char)month;
+    d.day       = (unsigned char)day;
+    d.dayofweek = 0;                        /* DOS recomputes this            */
+    if (year < 1980 || year > 2099 || _dos_setdate(&d) != 0)
+        st |= 1;
+
+    t.hour = (unsigned char)hour;
+    t.minute = (unsigned char)minute;
+    t.second = (unsigned char)second;
+    t.hsecond = 0;
+    if (_dos_settime(&t) != 0)
+        st |= 2;
+    return st;
+}

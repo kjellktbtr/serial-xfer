@@ -278,3 +278,32 @@ void fx_dir_close(void)
     }
     v_find_pending = 0;
 }
+
+/* --- the machine's clock -------------------------------------------------
+ *
+ * The Win32 build runs under Wine (and on NT/9x), where the clock is the
+ * host's: SetLocalTime() is the call, and it takes a SYSTEMTIME in local time.
+ * Same contract as the Win16 backend, including letting the platform refuse an
+ * impossible date rather than clamping it.
+ */
+int fx_setclock(unsigned year, unsigned month, unsigned day,
+                unsigned hour, unsigned minute, unsigned second)
+{
+    SYSTEMTIME st;
+    int st_status = 0;
+
+    ZeroMemory(&st, sizeof st);
+    st.wYear   = (WORD)year;
+    st.wMonth  = (WORD)month;
+    st.wDay    = (WORD)day;
+    st.wHour   = (WORD)hour;
+    st.wMinute = (WORD)minute;
+    st.wSecond = (WORD)second;
+
+    /* A date Wine/NT refuses comes back FALSE; nothing is stored.  The two
+     * halves go together here because the API takes one SYSTEMTIME, so a
+     * refusal is reported as "both fields" (3) rather than guessing which. */
+    if (!SetLocalTime(&st))
+        st_status = 3;
+    return st_status;
+}

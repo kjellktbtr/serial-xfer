@@ -69,6 +69,13 @@ int  fx_chdir(const char *path);
 int  fx_getftime(int h, unsigned *date, unsigned *time);
 int  fx_setftime(int h, unsigned date, unsigned time);
 
+/* Set the machine's clock.  Returns 0 when both were stored, 1 when the date
+ * was refused, 2 when the time was, 3 when both.  DOS validates the fields, so
+ * 02-30-2026 fails and 02-28-2026 succeeds -- that is the platform's answer and
+ * it is passed through unchanged. */
+int  fx_setclock(unsigned year, unsigned month, unsigned day,
+                 unsigned hour, unsigned minute, unsigned second);
+
 /* Directory cursor.  fx_dir_open() takes a DOS wildcard spec ("C:\DIR\*.*")
  * and returns 0 on success; fx_dir_next() returns 1 when it filled `ent`, 0 at
  * the end, -1 on error.  fx_dir_close() is safe to call at any time. */

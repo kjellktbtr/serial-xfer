@@ -55,6 +55,11 @@ T_EXEC = 20  # run a command: cmdline NUL flags -> ACK, DATA*, T_EOF(total, exit
 T_SCREEN = 21  # screen/memory capture: mode a0 a1 a2 -> ACK, DATA*, T_EOF
 T_EOF = 22  # end of an agent->host stream: total(4 LE) status(2 LE)
 T_TSR = 23  # resident mode: action(1) -> ACK(status), DATA*, T_EOF
+T_SETTIME = 26  # set the target's clock: year(2 LE) mo d h mi s -> ACK(status)
+#   26 is the first number above the frozen ranges.  23/24/25 are TSR, sector
+#   imaging and reboot, which WINX deliberately does not implement, and an agent
+#   that does not know 26 NAKs it -- which is exactly how a capability probe
+#   should answer.
 T_SECTOR = 24  # raw sector read: drive flags first(4 LE) count -> ACK, stream
 T_REBOOT = 25  # reset the machine: mode(1) 0 = warm, 1 = cold (protocol 3)
 T_ACK, T_NAK = 0x10, 0x11
@@ -520,6 +525,21 @@ class Link:
         self.xact(T_INFO)
         data, _ = self.read_stream()
         return data.decode("ascii", "replace")
+
+    def setclock(self, when: datetime.datetime | None = None) -> int:
+        """Set the target's clock from a datetime (default: now, local time).
+
+        Returns the agent's status byte: 0 both stored, 1 date refused,
+        2 time refused, 3 both refused.  The platform validates -- DOS will not
+        accept 02-30 -- so a refusal means nothing was stored for that field."""
+        if when is None:
+            when = datetime.datetime.now()  # noqa: DTZ005 - the target's clock is local
+        payload = (when.year & 0xFFFF).to_bytes(2, "little") + bytes([
+            when.month & 0xFF, when.day & 0xFF,
+            when.hour & 0xFF, when.minute & 0xFF, min(when.second, 59) & 0xFF,
+        ])
+        st = self.xact(T_SETTIME, payload)
+        return st[0] if st else 0
 
     def exec(self, cmd: str, flags: int = 0) -> tuple[bytes, int]:
         """Run `cmd` on the target. Returns (captured stdout, exit code)."""
@@ -1058,6 +1078,10 @@ def _cli(argv: list[str]) -> int:
     pe.add_argument("--echo", action="store_true", help="also show it on the DOS screen")
     pe.add_argument("--timeout", type=float, default=120.0,
                     help="give up after this many seconds (default 120)")
+    pc = sub.add_parser("setclock",
+                        help="set the target's date and time (WINX agents)")
+    pc.add_argument("when", nargs="?", default="now",
+                    help="'now' (default) or an explicit 'YYYY-MM-DD HH:MM[:SS]'")
     pi = sub.add_parser("info", help="print the agent banner (XC.COM)")
     ps = sub.add_parser("screen", help="capture the target's screen or memory")
     ps.add_argument("output", nargs="?", help="output file (.png or .txt; default stdout)")
@@ -1146,6 +1170,28 @@ def _cli(argv: list[str]) -> int:
         print(f"\n[exit code {status & 0x7FFF}"
               f"{', output truncated' if status & EOF_TRUNC else ''}]", file=sys.stderr)
         return 0
+    elif args.cmd == "setclock":
+        if args.when == "now":
+            when = datetime.datetime.now()  # noqa: DTZ005 - local time by definition
+        else:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    when = datetime.datetime.strptime(args.when, fmt)  # noqa: DTZ007
+                    break
+                except ValueError:
+                    continue
+            else:
+                print(f"cannot parse {args.when!r}; use YYYY-MM-DD HH:MM[:SS]",
+                      file=sys.stderr)
+                return 2
+        code = link.setclock(when)
+        what = {0: "date and time set",
+                1: "the target refused the DATE (nothing stored)",
+                2: "the target refused the TIME (nothing stored)",
+                3: "the target refused both date and time"
+                }.get(code, f"status {code}")
+        print(f"{when:%Y-%m-%d %H:%M:%S} -> {what}")
+        return 0 if code == 0 else 1
     elif args.cmd == "screen":
         import screen as screenmod
 

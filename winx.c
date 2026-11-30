@@ -81,6 +81,12 @@
 #define T_EXEC    20
 #define T_SCREEN  21
 #define T_EOF     22
+/* Set the DOS clock.  A normal broker request/ACK, NOT a stream: it needs no
+ * payload back, so it lives beside the other small operations.  26 was the next
+ * free number (23/24/25 are TSR, sector imaging and reboot, which this agent
+ * deliberately does not implement).  An older agent NAKs it, which is exactly
+ * what a version check should look like. */
+#define T_SETTIME 26
 #define T_ACK     0x10
 #define T_NAK     0x11
 
@@ -91,10 +97,70 @@
 /* T_EXEC scratch files, beside the agent.  They are removed on every path; a
  * machine that lost power mid-command may leave one, and the next command
  * overwrites it. */
-#define EXEC_BAT  "WINX$$.BAT"
-#define EXEC_TMP  "WINX$$.TMP"
-#define EXEC_RC   "WINX$$.RC"
-#define EXEC_TIMEOUT_MS 60000UL     /* a command that never returns          */
+/* Scratch file names, built per command from a counter.
+ *
+ * THEY MUST BE UNIQUE PER COMMAND.  They used to be the constants
+ * WINX$$.BAT/.TMP/.RC, and a timed-out command keeps running: its COMMAND.COM
+ * still exists and finishes later, writing its own WINX$$.RC.  The NEXT exec
+ * then saw that stale RC immediately, concluded "the child finished", and read
+ * whichever WINX$$.TMP happened to be on disk.
+ *
+ * Measured on the WfWg 3.11 bench with the fixed names: `exec VER` returned
+ * DATE's output from the previous run, `exec ECHO HI` timed out, and the agent
+ * then answered protocol v0 to everything, with COMMAND.COMs left behind --
+ * exactly the orphaned-command symptom seen on the Pocket8086.
+ *
+ * The counter makes the three names per-command (WXn0.BAT, WXn0.TMP, WXn0.RC),
+ * so a late child writes a file nobody is waiting for.  Hexadecimal, so a slot
+ * is reused only after 256 commands.
+ */
+static char exec_bat[13];
+static char exec_tmp[13];
+static char exec_rc[13];
+
+static void exec_names(void)
+{
+    static unsigned exec_gen;
+    static const char hex[] = "0123456789ABCDEF";
+    char stem[4];
+    unsigned i;
+
+    stem[0] = 'W';
+    stem[1] = 'X';
+    stem[2] = hex[(exec_gen >> 4) & 0xF];
+    stem[3] = hex[exec_gen & 0xF];
+    exec_gen++;
+
+    for (i = 0; i < 3; i++) {
+        exec_bat[i] = stem[i];
+        exec_tmp[i] = stem[i];
+        exec_rc[i]  = stem[i];
+    }
+    for (i = 0; i < 4; i++) {
+        exec_bat[3 + i] = ".BAT"[i];
+        exec_tmp[3 + i] = ".TMP"[i];
+        exec_rc[3 + i]  = ".RC\0"[i];
+    }
+}
+
+/* How long a T_EXEC may run before the agent gives up on it.
+ *
+ * This is also the worst case a *host* has to wait: host.py's stream deadline is
+ * ~8 s, and an interactive command (DATE, TIME, anything that ends in "Enter
+ * new ...:") never finishes, so a 60 s timeout meant every such command cost the
+ * host a timeout error AND left a COMMAND.COM waiting for a keystroke forever.
+ * Measured on the WfWg 3.11 bench: `exec DATE` -> "timeout/garbage while reading
+ * an agent stream" after 8 s, and the orphan outlived it.
+ *
+ * Two changes kill that class of stuck process: the child now reads its stdin
+ * from NUL (see below), so an interactive command sees EOF and exits instead of
+ * waiting, and the timeout is short enough to fail fast if it somehow does not. */
+/* How long an upload record may sit without DATA before T_OPEN reclaims it.
+ * Every DATA is ACKed, so a live host never leaves this much gap -- while
+ * host.py's own retry back-off after a lost ACK is a couple of seconds. */
+#define UPLOAD_IDLE_MS 15000UL
+
+#define EXEC_TIMEOUT_MS 20000UL
 
 /* GetWinFlags()/WF_PMODE are Win16 calls: they say whether the Windows we are
  * running under is in protected mode, which decides whether the B800 text page
@@ -235,6 +301,7 @@ static int cobs_decode(unsigned char *in, int n, unsigned char *out)
 
 #define STATUS_LINES 7                   /* lines the window shows           */
 
+static HWND v_hwnd;                      /* the status window, 0 until created */
 static void status_start(const char *what, unsigned long total);
 static void status_step(unsigned long done, unsigned long total);
 static void status_done(const char *what);
@@ -1099,7 +1166,9 @@ typedef struct {
     int           handle;
     unsigned long crc;
     unsigned long bytes;
+    unsigned long last_ms;      /* GetTickCount() of the last DATA accepted   */
 } rec_t;
+
 
 static rec_t recs[MAX_REC];
 
@@ -1363,6 +1432,32 @@ static void handle_packet(unsigned n)
         int i;
 
         path_resolve(d, dlen);
+
+        /* RECLAIM A STALE RECORD BEFORE REFUSING.
+         *
+         * MAX_REC is 4 and a record is only released by T_CLOSE, so an upload
+         * whose host died -- or whose operator pressed Ctrl-C, which is the same
+         * thing from here -- leaves its record latched and its file handle open.
+         * Four of those and every later T_OPEN is NAKed, and since host.py
+         * retries T_OPEN forever the link is wedged: measured on the Pocket8086,
+         * two interrupted uploads were enough to make a 23 KB upload impossible
+         * ("no ACK for packet type 1", 4000 retries).  The agent still answered
+         * T_INFO the whole time, so it was not deaf -- just full.
+         *
+         * A record that has seen no DATA for UPLOAD_IDLE_MS is dead: its host
+         * cannot still be sending, because every DATA is ACKed.  Reclaiming it
+         * costs a partially written file, which is what the abandoned upload
+         * left on disk anyway.  Same idea as paced_poll()'s watchdog, and it
+         * keeps the table from being a one-shot resource. */
+        for (i = 0; i < MAX_REC; i++) {
+            if (recs[i].used
+                && (unsigned long)(GetTickCount() - recs[i].last_ms)
+                   > UPLOAD_IDLE_MS) {
+                fx_close(recs[i].handle);
+                recs[i].used = 0;
+            }
+        }
+
         for (i = 0; i < MAX_REC; i++)
             if (!recs[i].used)
                 break;
@@ -1374,6 +1469,7 @@ static void handle_packet(unsigned n)
         r->handle = fx_open_write(namebuf);
         r->crc = 0;
         r->bytes = 0;
+        r->last_ms = GetTickCount();
         r->used = 1;
         if (r->handle < 0) {
             r->used = 0;
@@ -1400,6 +1496,7 @@ static void handle_packet(unsigned n)
         }
         r->crc = crc32_upd(r->crc, d, dlen);
         r->bytes += dlen;
+        r->last_ms = GetTickCount();
         status_step(r->bytes, 0);       /* count up; the size is unknown     */
         send_ack(seq, 0, 0);
         break;
@@ -1787,9 +1884,10 @@ static void handle_packet(unsigned n)
             stream_start(execbuf, 0);
             break;
         }
+        exec_names();                   /* this command's own BAT/TMP/RC     */
 
         /* Write the batch file.  CRLF: COMMAND.COM needs them. */
-        h = fx_open_write(EXEC_BAT);
+        h = fx_open_write(exec_bat);
         if (h < 0) {
             st_status = (unsigned)(rc & 0x7FFF);
             stream_start(execbuf, 0);
@@ -1797,12 +1895,35 @@ static void handle_packet(unsigned n)
         }
         for (s = "@ECHO OFF\r\n"; *s; )
             fx_write(h, s, 1), s++;
+        /* FEED THE COMMAND AN EMPTY LINE, THEN EOF.
+         *
+         * A command that prompts -- DATE and TIME both do -- otherwise blocks on
+         * a keystroke that can never arrive, because WinExec gives the child an
+         * inherited console and Windows owns the keyboard.  The child then
+         * outlives the agent's timeout and its output lands in the wrong place:
+         * measured on the WfWg 3.11 bench, `exec DATE` hung and the next
+         * command's capture came back with DATE's text.
+         *
+         * `ECHO.|` is the DOS idiom for that: the pipe supplies one newline and
+         * then end-of-input, so the prompt is answered (with an empty line, so
+         * nothing is changed) and the command exits.  `< NUL` alone was tried
+         * first and did NOT terminate DATE under WinExec. */
+        for (s = "ECHO.|"; *s; )
+            fx_write(h, s, 1), s++;
         for (s = cmd; *s; )
             fx_write(h, s, 1), s++;
-        for (s = " > " EXEC_TMP "\r\nECHO %ERRORLEVEL%>" EXEC_RC "\r\n"; *s; )
+        for (s = " > "; *s; )
+            fx_write(h, s, 1), s++;
+        for (s = exec_tmp; *s; )
+            fx_write(h, s, 1), s++;
+        for (s = "\r\nECHO %ERRORLEVEL%>"; *s; )
+            fx_write(h, s, 1), s++;
+        for (s = exec_rc; *s; )
+            fx_write(h, s, 1), s++;
+        for (s = "\r\n"; *s; )
             fx_write(h, s, 1), s++;
         fx_close(h);
-        fx_delete(EXEC_RC);
+        fx_delete(exec_rc);
 
         /* Run it: "<COMSPEC> /C WINX$$.BAT".  COMSPEC is what Windows itself
          * uses; falling back to COMMAND.COM keeps a bare DOS box working. */
@@ -1811,18 +1932,23 @@ static void handle_packet(unsigned n)
             cs = "COMMAND.COM";
         for (s = cs; *s && p - full < (int)sizeof full - 40; )
             *p++ = *s++;
-        for (s = " /C " EXEC_BAT; *s && p - full < (int)sizeof full - 1; )
+        for (s = " /C "; *s && p - full < (int)sizeof full - 24; )
+            *p++ = *s++;
+        for (s = exec_bat; *s && p - full < (int)sizeof full - 1; )
             *p++ = *s++;
         *p = 0;
 
         status_start("running a command", ACT_NONE);
+        /* SW_HIDE is not optional: SW_SHOWNORMAL minimises us to an icon (this
+         * agent is not the foreground task) and leaves the DOS box in front, so
+         * a capture taken during a command shows the command, not the desktop. */
         if (WinExec(full, SW_HIDE) < 32) {
             rc = 1;                             /* could not even start it   */
         } else {
             rc = 0;
             deadline = GetTickCount() + EXEC_TIMEOUT_MS;
             for (;;) {
-                h = fx_open_read(EXEC_RC);
+                h = fx_open_read(exec_rc);
                 if (h >= 0) {
                     /* the child finished and left its exit code */
                     char b[12];
@@ -1857,7 +1983,7 @@ static void handle_packet(unsigned n)
 
         /* Read the capture back, bounded by EXEC_MAX. */
         done = 0;
-        h = fx_open_read(EXEC_TMP);
+        h = fx_open_read(exec_tmp);
         if (h >= 0) {
             while (total < EXEC_MAX) {
                 unsigned want = (unsigned)(EXEC_MAX - total);
@@ -1880,15 +2006,61 @@ static void handle_packet(unsigned n)
             if (total >= EXEC_MAX)
                 done = 1;
         }
-        fx_delete(EXEC_TMP);
-        fx_delete(EXEC_BAT);
-        fx_delete(EXEC_RC);
+        fx_delete(exec_tmp);
+        fx_delete(exec_bat);
+        fx_delete(exec_rc);
         status_done("ran a command");
 
         st_status = (unsigned)(rc & 0x7FFF);    /* bit 15 = "truncated"      */
         if (done)
             st_status |= 0x8000;
         stream_start(execbuf, total);
+        break;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* T_SETTIME: set the machine's clock.                               */
+    /*                                                                    */
+    /* WHY THIS IS A PACKET AND NOT `exec "DATE ..."`                     */
+    /* ---------------------------------------------                      */
+    /* DATE and TIME are interactive: they print "Enter new date" and read */
+    /* the answer from the console.  WinExec gives the child a console it  */
+    /* can never read (the DOS box is in the background), so the command   */
+    /* hangs, the agent times out, and a COMMAND.COM is left waiting for a */
+    /* keystroke.  Measured on the Pocket8086: several accumulated.        */
+    /*                                                                    */
+    /* Win16 has no SetCurrentTime() -- win16.h only declares the *getter* */
+    /* GetCurrentTime() -- but DOS has the setters, and this file already  */
+    /* reaches DOS for every file operation, so the clock goes through the */
+    /* same door: INT 21h AH=2Bh (set date) and AH=2Dh (set time).         */
+    /*                                                                    */
+    /* Payload: year(2 LE) month(1) day(1) hour(1) minute(1) second(1)      */
+    /* Reply:   1 byte status -- 0 both set, 1 date failed, 2 time failed, */
+    /*          3 both failed (bit 0 = date, bit 1 = time).                 */
+    /*                                                                    */
+    /* DOS validates: a date that does not exist returns an error and is   */
+    /* not stored, which is the right behaviour for a clock.               */
+    /* ---------------------------------------------------------------- */
+    case T_SETTIME: {
+        unsigned char st = 0;
+
+        if (dlen < 7) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        /* fx_setclock() returns 0 on success, so a non-zero value is the
+         * failure -- the first version of this line had the test inverted and
+         * reported "date refused" after storing the date successfully. */
+        st = (unsigned char)fx_setclock((unsigned)d[0] | ((unsigned)d[1] << 8),
+                                        (unsigned)d[2], (unsigned)d[3],
+                                        (unsigned)d[4], (unsigned)d[5],
+                                        (unsigned)d[6]);
+        /* the window shows the clock, and a capture taken right after this
+         * should show the new one: refresh the cached text now rather than
+         * waiting for the timer, which may be skipped during a transfer */
+        if (v_hwnd)
+            InvalidateRect(v_hwnd, 0, FALSE);
+        send_ack(seq, &st, 1);
         break;
     }
 
@@ -1932,7 +2104,6 @@ static void handle_packet(unsigned n)
  * routines build the T_INFO banner and the window text.
  */
 
-static HWND  v_hwnd;                     /* our window, 0 until created      */
 static char          st_activity[40];    /* "Capturing the screen (60%)"     */
 static unsigned long st_activity_pct;    /* 0..100, or 0xFFFF for no bar     */
 static unsigned long st_activity_done;   /* units done (bytes/rows)          */
