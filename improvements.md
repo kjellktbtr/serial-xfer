@@ -186,3 +186,69 @@ restarts forever.  Measured: one frame in eleven corrupt even paced.
 Already listed above; the Pocket8086 wedged inside `T_EXEC` once and had to be
 restarted by hand.  Until that is understood, treat `T_EXEC` as unsafe there and
 use dedicated packets (`T_SETTIME`) or `SETCLK.COM` instead.
+
+## Idea: let the agent replace itself (WinExec + WM_QUIT)
+
+Today every WINX change costs a human standing at the machine: the running EXE
+cannot be overwritten safely, and once it quits nothing restarts it.
+
+Win16 **can** do this. `WinExec` starts a new program, and `PostQuitMessage`
+leaves ours cleanly; the catch is ordering, because Windows will not let you
+overwrite the EXE that is executing.
+
+Safe sequence, when the host pushes a new build under a temporary name:
+
+1. `PostQuitMessage(0)` and return from `WinMain`, so the EXE on disk is no
+   longer in use.           Mechanisms: a small `WINX$$.BAT` written by the agent
+   and launched with `WinExec(cmd, SW_HIDE)` **before** quitting, containing
+   `:loop` / `DEL WINX.EXE` / `IF EXIST WINX.EXE GOTO loop` / `REN NEW WINX.EXE`
+   / `WIN WINX.EXE 9600`.  A batch file survives its parent, which is the whole
+   trick, and the retry loop covers the moment between "WinMain returned" and
+   "Windows has released the image".
+2. Decide who owns the file: the batch does the rename, so the agent only has
+   to quit.
+
+- [ ] Not implemented.  It needs the self-update path above plus a way for the
+      host to know the agent came back (the agent already sends a lone ACK at
+      start-up, so `host.py` can simply wait for one).
+- [ ] Careful with `T_EXEC`'s scratch files: WinExec of a batch is the one path
+      that has wedged this agent on real-mode 3.0 before.  Test on the bench
+      first, then on the Pocket.
+
+## Idea: a RAM trampoline for machine code (512 bytes uploaded and executed)
+
+This is the strongest idea for this project, because it removes the constraint
+that caused today's problems: **the polled receive loop**.
+
+The agent currently loses bytes because it can only read the UART when Windows
+schedules it.  A small resident block that the host uploads over the wire and
+then calls would not have that problem -- it could hold the CPU in a tight
+`in`/`out` loop for exactly as long as one frame needs, ACK it, and return.
+That is how XC.COM behaves and why it never overruns.
+
+Feasibility, concretely for this machine:
+
+- **Position independence**: not needed if the block is entered with a known
+  base. `GlobalAlloc` gives a segment, so segment-relative addressing works:
+  `call far ptr buffer:0` and code that uses `cs:`-relative data.  With
+  `cpu 8086` there is no `EIP`-relative addressing, so either (a) load DS/ES
+  from CS at entry (two instructions, and 8086 has `mov ax, cs`), or (b) keep
+  the whole block in one segment and address locals from BP.  (b) is simplest.
+- **Size**: 512 bytes is generous for one job. A poll-and-ACK loop for one
+  frame is tens of bytes; a PackBits row compressor is a few hundred.
+- **Cost**: the block has to be uploaded, so it has to arrive over the very
+  link that is unreliable.  It should therefore be sent with `--chunked` (which
+  cannot latch a record) and be small -- which argues for *several* small
+  primitives rather than one big program.
+- **Risk**: this is executing arbitrary bytes on a machine with no memory
+  protection and no way to recover without a human. A bad block hangs the
+  agent.  It needs a strict convention: one entry point, fixed maximum run
+  time, always returns, never touches DOS or GDI.
+
+- [ ] Start with one primitive only: `RX_ONE_FRAME` -- poll the UART for one
+      COBS frame, ACK it, return.  If that removes the CRC errors at 9600, the
+      idea is proven and the rest (compression, capture assist) follows.
+- [ ] Note the 8086 part is not the constraint here; the *scheduling* is.
+      A block running inside Windows 3.0 real mode is still pre-empted by
+      Windows' own timer, so the tight loop must be short enough to finish
+      inside one scheduler slice (~55 ms) -- one frame at 9600 takes 13 ms.
