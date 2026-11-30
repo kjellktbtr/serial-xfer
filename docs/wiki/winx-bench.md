@@ -88,6 +88,28 @@ preemptive-scheduling case; the Pocket8086 runs Windows 3.0 in real mode.
 8. Never write `SYSTEM.INI` with Python `read_text`/`write_text` — it dropped
    `[386Enh]` and Windows refused to start. `sed -i` is byte-safe.
 
+## Wine: a display bench, not a protocol bench
+
+`tools/winx_wine.sh` runs `WINX.EXE` on a private Xvfb display and screenshots
+it. It is **only good for the window**: this agent talks to the UART with raw
+`in`/`out` instructions, and under Wine those hit the host's real I/O ports, so
+`T_VERSION` never gets an answer there (measured: `version: 0`). Use the QEMU
+bench whenever the protocol is what you are testing.
+
+It is genuinely useful for the UI, though: a full `wine` + screenshot cycle is
+about 10 seconds against ~90 seconds for a QEMU boot. Every layout and font bug
+below was found this way and then confirmed on the real WfWg 3.11.
+
+Two things the Wine run taught that a screenshot alone cannot:
+
+- **`WINX.DAT`.** The agent rewrites this file every second with exactly the
+  lines it draws. On a Pocket8086 with no monitor that file is the only way to
+  read the status, and during development it is the oracle: text in the file vs
+  text on screen tells you immediately whether a problem is in the model or in
+  the rendering.
+- **Wine's `GetVersion()` is not 3.0.** It reports 0x0395, so the window said
+  "Win 3.95"; that is Wine telling the truth about itself, not a bug.
+
 ## `check` — what it verifies
 
 `python3 tools/winx_bench.py check` asserts, and passes all of:
@@ -104,6 +126,26 @@ preemptive-scheduling case; the Pocket8086 runs Windows 3.0 in real mode.
 `tools/winx_bench.py extract SHOT.RLE SHOT.RLE` copies the capture out of the
 image (bench stopped), and `python3 winx_screen.py SHOT.RLE shot.png` renders
 it: Program Manager, the agent window and the grey desktop, pixel for pixel.
+
+## The status window
+
+The window shows build, port, connection, activity and counters, and `T_INFO`
+returns the same seven lines so a host can read it without a monitor. Its three
+bugs were all rendering, and all invisible in a screenshot until compared with
+`WINX.DAT`:
+
+1. **`SelectObject(hdc, GetStockObject(SYSTEM_FIXED_FONT))` breaks the DC.** A
+   three-line test program showed it: with the default DC font
+   `GetTextMetrics` reports `h = 16` and `TextOut` is correct; after selecting
+   the stock fixed font the height comes back **-23** and every string — even a
+   plain literal — is drawn as unrelated glyphs. The window now keeps the DC's
+   own font.
+2. **A shortened line left the previous text behind.** `WM_ERASEBKGND` was
+   suppressed on the assumption that the paint code covers every pixel; it does
+   not. The paint handler now fills the client rect first.
+3. **`strlen()` on a far pointer in a large-model build.** The length came back
+   too large, so stray glyphs appeared after the end of the longest lines.
+   `status_line()` now returns its own length instead.
 
 ## Bugs the bench found (all fixed in `winx.c`)
 

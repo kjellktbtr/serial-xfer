@@ -232,3 +232,33 @@ verified pixel-for-pixel. Six defects came out of it:
 `SHOT.RLE` is now `WXR2` with the palette in the file; `winx_screen.py` decodes
 4/8/16 bpp and still reads the old `WXR1`. XFER.COM is byte-identical
 (`9488ec34…`), `test_com.py` says ALL TESTS PASS, `tests/xc_e2e.py` is 31/31.
+
+## 2026-11-30 09:15 — WINX.EXE shows what it is doing, and a Wine display bench
+
+The agent window used to be an empty white rectangle. It now shows the build
+stamp (date + short SHA, from a Makefile-generated `winx_build.h`), port, baud
+and protocol, whether a host is connected, what it is doing right now with a
+progress bar, packet/byte/CRC counters, peak throughput, uptime, the DOS clock
+and the Windows version. `T_INFO` returns the same seven lines, so a host can
+read the status without a monitor — and the agent rewrites `WINX.DAT` every
+second with the identical text, which is both a no-monitor readout and the
+oracle that made the rendering bugs findable.
+
+`tools/winx_wine.sh` runs the agent under Wine on a private Xvfb display (about
+10 seconds for a cycle, against ~90 for a QEMU boot). It is a *display* bench
+only: the agent uses raw `in`/`out` UART accesses, which under Wine hit the
+host's real I/O ports, so the protocol does not work there (`version: 0`).
+
+Three rendering bugs, all found by comparing `WINX.DAT` with the screenshot:
+
+- `SelectObject(hdc, GetStockObject(SYSTEM_FIXED_FONT))` leaves the DC with an
+  unusable font in this WfWg 3.11 *and* under Wine: `GetTextMetrics` returns
+  `h = -23` and every string, literals included, is drawn as unrelated glyphs.
+  Proved with a three-line test program; the window keeps the DC's own font.
+- `WM_ERASEBKGND` was suppressed on the assumption that the paint code covers
+  every pixel. It does not, so a line that got shorter left the old text behind.
+- `strlen()` on a far pointer in a large-model build returned too large a
+  length; `status_line()` now returns its own.
+
+Verified on the real WfWg 3.11 (QEMU): the window renders cleanly, `check` is
+12/12, and `T_INFO` reports `Win 3.10 protected mode`.

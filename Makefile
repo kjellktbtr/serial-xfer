@@ -1,7 +1,7 @@
 # serial-xfer — build the DOS agents and run the test suites.
 # SPDX-License-Identifier: GPL-2.0-only
 
-.PHONY: all test lint format clean xc test-xc e2e winx
+.PHONY: all test lint format clean xc test-xc e2e winx FORCE
 
 WATCOM  ?= /opt/watcom
 WCBIN   := $(WATCOM)/binl
@@ -24,7 +24,21 @@ XFER.COM: xfercom.asm
 # programs run -- which the DOS agent cannot do.
 winx: WINX.EXE
 
-WINX.EXE: winx.c pbpack.c pbpack.h
+# The window (and T_INFO) show which build is running, so a stale WINX.EXE on a
+# real machine is obvious.  The stamp goes in a generated header rather than on
+# the compiler command line: quoting a value with spaces through make -> shell
+# -> wcl splits the argument and Open Watcom reads the pieces as filenames.
+WINX_BUILD    ?= $(shell date -u +%Y-%m-%dT%H:%MZ)$(shell git rev-parse --short HEAD 2>/dev/null | sed 's/^/+g/')
+WINX_BUILT_BY ?= $(shell whoami)@$(shell hostname -s)
+
+winx_build.h: FORCE
+	@printf '#define WINX_BUILD "%s"\n#define WINX_BUILT_BY "%s"\n' \
+	    '$(WINX_BUILD)' '$(WINX_BUILT_BY)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+FORCE:
+
+WINX.EXE: winx.c pbpack.c pbpack.h winx_build.h
 	$(WCL) -bt=windows -l=windows -ml -2 -zq -w=3 \
 	    -i=$(WATCOM)/h/win -k8192 -fe=WINX.EXE winx.c pbpack.c
 

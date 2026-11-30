@@ -42,7 +42,7 @@ Update this file whenever a wiki page is created or significantly changed.
 - [xc-tsr.md](xc-tsr.md) — Resident mode: design, measured failure, verdict (not supported in v1), fix path
 
 ### Tools
-- [winx-bench.md](winx-bench.md) — `tools/winx_bench.py`: headless QEMU Windows 3.11 bench for WINX.EXE (sockets, monitor, sendkey, gotchas)
+- [winx-bench.md](winx-bench.md) — `tools/winx_bench.py` (QEMU) and `tools/winx_wine.sh` (Wine, display only): benches for WINX.EXE, its status window, and the rendering bugs they exposed
 
 ### GUI
 - [mountgui.md](mountgui.md) — `mountgui.py`: Tkinter mount control panel (LinkStatus, _MonitoredTransport, platform helpers, build_and_run)

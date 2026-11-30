@@ -46,6 +46,8 @@
 
 #include <windows.h>
 #include <io.h>
+#include <dos.h>
+#include <string.h>
 #include <fcntl.h>
 #include "pbpack.h"
 
@@ -66,6 +68,11 @@
 
 #define WINX_VERSION 3
 #define EXE_NAME     "WINX"
+#define WINX_COPYRIGHT "GPL-2.0-only"
+
+/* Which binary this is, stamped at build time by the Makefile (winx_build.h),
+ * so the window and T_INFO can say it without a runtime date lookup. */
+#include "winx_build.h"
 
 /* ------------------------------------------------------------------------- */
 /* Port I/O — #pragma aux so that none of this needs the C runtime.          */
@@ -92,6 +99,20 @@ static unsigned char txq[FRAME_MAX + 32];/* pending transmit bytes            */
 static unsigned      txn, txr;           /* write/read positions in txq       */
 static unsigned char op[PKT_MAX];        /* packet under construction         */
 static unsigned char enc[FRAME_MAX + 32];
+
+/* Counters the status window shows.  Declared here (not with the window code)
+ * because the packet paths update them. */
+static unsigned long st_rx_packets;      /* packets received from the host   */
+static unsigned long st_tx_packets;      /* packets sent to the host         */
+static unsigned long st_rx_bytes;        /* payload bytes received           */
+static unsigned long st_tx_bytes;        /* payload bytes sent               */
+static unsigned long st_crc_errors;      /* frames that failed the CRC       */
+static unsigned long st_naks;            /* T_NAK sent (bad CRC)             */
+static unsigned long st_peak_bps;        /* best rate seen, bytes/second     */
+static unsigned long st_uptime_ms;       /* our own clock; see status_line   */
+static unsigned long st_polls;           /* main-loop iterations             */
+static unsigned long st_rx_raw;          /* raw bytes taken off the UART     */
+static unsigned long st_last_rx;         /* GetTickCount() of the last frame */
 
 /* ------------------------------------------------------------------------- */
 /* Codecs — byte-for-byte the same as xc_proto.c                             */
@@ -149,6 +170,19 @@ static int cobs_decode(unsigned char *in, int n, unsigned char *out)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Status reporting, forward-declared because the packet paths update it.    */
+/* ------------------------------------------------------------------------- */
+
+#define STATUS_LINES 7                   /* lines the window shows           */
+
+static void status_start(const char *what, unsigned long total);
+static void status_step(unsigned long done, unsigned long total);
+static void status_done(const char *what);
+static int status_line(unsigned which, char *out);
+#define STATUS_LINE_MAX 160              /* room for the longest line        */
+static char *put_ul(char *p, unsigned long v, unsigned width, char pad);
+
+/* ------------------------------------------------------------------------- */
 /* UART — non-blocking in both directions.                                   */
 /* ------------------------------------------------------------------------- */
 
@@ -200,6 +234,12 @@ static void send_packet(unsigned char type, unsigned char seq,
     unsigned i, plen, crc;
     int enclen;
 
+    if (type == T_NAK)
+        st_naks++;
+    else if (type != T_ACK && type != T_DATA && type != T_EOF) {
+        st_tx_packets++;
+        st_tx_bytes += n;
+    }
     if (n > PKT_MAX - 4)
         n = PKT_MAX - 4;
     op[0] = type;
@@ -279,6 +319,7 @@ static void stream_send_next(void)
         send_packet(T_DATA, st_seq++, st_ptr, chunk);
         st_ptr  += chunk;
         st_left -= chunk;
+        status_step(st_total - st_left, st_total);
     } else {
         b[0] = (unsigned char)(st_total & 0xFF);
         b[1] = (unsigned char)((st_total >> 8) & 0xFF);
@@ -304,6 +345,7 @@ static void stream_start(unsigned char far *data, unsigned long n)
     st_seq      = 0;
     st_eof_sent = 0;
     st_active   = 1;
+    status_start("sending to the host", n);
     stream_send_next();
 }
 
@@ -353,6 +395,7 @@ static int wire_ack(unsigned char type)
     if (st_eof_sent) {                          /* the whole stream is done */
         st_active = 0;
         st_eof_sent = 0;
+        status_done("sent, waiting");
         return 1;
     }
     stream_send_next();                         /* next DATA, or the T_EOF  */
@@ -373,11 +416,30 @@ static void dispatch_frame(void)
     if (len >= 4) {
         unsigned got = ((unsigned)pk[len - 2] << 8) | pk[len - 1];
         if (got == crc16(pk, (unsigned)len - 2)) {
+            /* A host frame arrived: this is what "connected" means, and it is
+             * also where the throughput counter is fed. */
+            {
+                unsigned long now = GetTickCount();
+                unsigned long gap = now - st_last_rx;
+
+                st_last_rx = now;
+                if (gap > 250UL && gap < 5000UL) {
+                    /* packets are paced by this host, so ~4 per second at best
+                     * on a slow line: only a real gap gives a useful rate */
+                    unsigned long bps = ((unsigned long)len * 1000UL) / gap;
+                    if (bps > st_peak_bps && bps < 100000UL)
+                        st_peak_bps = bps;
+                }
+            }
             /* T_ACK (0x10 = T_VERSION) and T_NAK (0x11 = T_INFO) are told
              * apart from real requests by direction, before dispatch. */
-            if (!wire_ack(pk[0]))
+            if (!wire_ack(pk[0])) {
+                st_rx_packets++;
+                st_rx_bytes += (len >= 6) ? (len - 6) : 0;
                 handle_packet((unsigned)len);
+            }
         } else {
+            st_crc_errors++;
             send_packet(T_NAK, pk[1], 0, 0);
         }
     }
@@ -393,6 +455,7 @@ static void rx_poll(void)
             break;
         {
             unsigned char c = inport(v_base);
+            st_rx_raw++;
             if (c == 0) {                       /* frame delimiter          */
                 if (rxn > 0)
                     dispatch_frame();
@@ -530,6 +593,7 @@ static unsigned long capture_to_file(void)
     bi->bmiHeader.biYPelsPerMeter = 0;
     bi->bmiHeader.biSizeImage = 0;
 
+    status_start("capturing the screen", h);
     fh = _lcreat(SHOT_FILE, 0);
     if (fh < 0) { shot_error = "cannot create SHOT.RLE"; ok = 0; }
 
@@ -608,6 +672,8 @@ static unsigned long capture_to_file(void)
             total += plen + 2;
         }
 
+        status_step(y + n, h);
+
         /* one ping per band: keeps the host's read deadline alive and tells
          * it the capture is still progressing */
         keepalive();
@@ -629,6 +695,18 @@ static unsigned long capture_to_file(void)
     DeleteObject(hbm);
     DeleteDC(hdcMem);
     DeleteDC(hdcScreen);
+    if (ok) {
+        char msg[40];
+        char *d = msg;
+        const char *s = "captured ";
+        while (*s) *d++ = *s++;
+        d = put_ul(d, total, 1, '0');
+        for (s = " bytes"; *s; ) *d++ = *s++;
+        *d = 0;
+        status_done(msg);
+    } else {
+        status_done(shot_error ? shot_error : "capture failed");
+    }
     return ok ? total : 0;
 }
 
@@ -638,7 +716,7 @@ static unsigned long capture_to_file(void)
 /* Packet dispatch — same numbers, same payloads.                            */
 /* ------------------------------------------------------------------------- */
 
-static char infobuf[96];
+static char infobuf[STATUS_LINES * STATUS_LINE_MAX + 128];
 
 static void handle_packet(unsigned n)
 {
@@ -656,16 +734,25 @@ static void handle_packet(unsigned n)
 
     case T_INFO: {
         char *p = infobuf;
-        char *s;
-        unsigned v;
+        char *s = EXE_NAME " " "1.0 win16 COM1 ";
+        int   i;
 
-        for (s = EXE_NAME " " "1.0 win16 COM1 "; *s; ) *p++ = *s++;
+        for (; *s; ) *p++ = *s++;
         for (s = v_baud; *s; ) *p++ = *s++;
         for (s = " baud proto "; *s; ) *p++ = *s++;
-        v = WINX_VERSION;
-        if (v >= 10) *p++ = (char)('0' + v / 10);
-        *p++ = (char)('0' + v % 10);
-        for (s = " win3.0 pumped"; *s; ) *p++ = *s++;
+        *p++ = (char)('0' + WINX_VERSION % 10);
+        for (s = " win3.0 pumped" "\r\n"; *s; ) *p++ = *s++;
+
+        /* The rest is the same text the window shows, so a host can read the
+         * build, the connection state and what the agent is doing without a
+         * human looking at the screen.  CRLF-separated for terminals. */
+        for (i = 0; i < STATUS_LINES; i++) {
+            status_line((unsigned)i, p);
+            while (*p) p++;
+            *p++ = '\r';
+            *p++ = '\n';
+        }
+        *p = 0;
         send_ack(seq, 0, 0);
         stream_start((unsigned char *)infobuf, (unsigned long)(p - infobuf));
         break;
@@ -787,61 +874,444 @@ static void handle_packet(unsigned n)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Window procedure and main loop.                                           */
+/* Status window                                                             */
 /* ------------------------------------------------------------------------- */
 
-static char szClass[] = "WinXAgent";
-static char szTitle[] = EXE_NAME " - serial-xfer (Windows)";
+/* WHAT THE OPERATOR CAN SEE, AND WHY IT MATTERS
+ * --------------------------------------------
+ * This agent runs on a machine with no monitor in normal use: the whole point
+ * of the project is to drive it over the serial line.  When the host cannot
+ * reach it, the only way to tell "the agent is alive and nobody has called"
+ * from "the agent is stuck" is the screen, and until now the window was an
+ * empty white rectangle.  So it now shows the five things you actually need:
+ *
+ *   - which build this is (so a stale WINX.EXE on a real machine is obvious),
+ *   - the port, baud rate and protocol version,
+ *   - whether a host is connected (and how long since the last packet),
+ *   - what the agent is doing right now (a capture, a transfer, idle),
+ *   - counters that prove it is still working.
+ *
+ * Everything is kept in a handful of statics updated by the protocol code, and
+ * redrawn from a timer.  No allocation, no floating point, no sprintf: the same
+ * routines build the T_INFO banner and the window text.
+ */
 
-long FAR PASCAL _export WndProc(HWND hWnd, unsigned msg,
-                                unsigned wParam, LONG lParam)
+static HWND  v_hwnd;                     /* our window, 0 until created      */
+static char          st_activity[40];    /* "Capturing the screen (60%)"     */
+static unsigned long st_activity_pct;    /* 0..100, or 0xFFFF for no bar     */
+static unsigned long st_activity_done;   /* units done (bytes/rows)          */
+static unsigned long st_activity_total;  /* units expected                   */
+static unsigned long st_activity_ms;     /* when the activity started        */
+static unsigned char st_activity_live;   /* 1 while something is running     */
+
+#define ACT_NONE 0xFFFFUL                /* "no progress bar for this one"   */
+
+/* A host is "connected" if we heard from it recently.  The host paces every
+ * exchange, so silence for a couple of seconds means nobody is driving. */
+#define LINK_IDLE_MS 3000UL
+
+static void status_start(const char *what, unsigned long total)
 {
+    char *d = st_activity;
+    const char *s = what;
+
+    while (*s && d < st_activity + sizeof st_activity - 1)
+        *d++ = *s++;
+    *d = 0;
+    st_activity_total = total;
+    st_activity_done  = 0;
+    st_activity_pct   = total ? 0 : ACT_NONE;
+    st_activity_ms    = GetTickCount();
+    st_activity_live  = 1;
+    if (v_hwnd)
+        InvalidateRect(v_hwnd, 0, FALSE);
+}
+
+static void status_step(unsigned long done, unsigned long total)
+{
+    st_activity_done = done;
+    if (total && st_activity_pct != ACT_NONE)
+        st_activity_pct = (done > total) ? 100 : (done * 100UL) / total;
+}
+
+static void status_done(const char *what)
+{
+    char *d = st_activity;
+    const char *s = what;
+
+    while (*s && d < st_activity + sizeof st_activity - 1)
+        *d++ = *s++;
+    *d = 0;
+    st_activity_pct  = ACT_NONE;
+    st_activity_live = 0;
+    if (v_hwnd)
+        InvalidateRect(v_hwnd, 0, FALSE);
+}
+
+static int status_link_state(void)
+{
+    if (st_last_rx == 0)
+        return 0;                        /* never heard from a host          */
+    return (GetTickCount() - st_last_rx < LINK_IDLE_MS) ? 2 : 1;
+}
+
+/* --- tiny formatting helpers (no stdio in a Win16 app) -------------------- */
+
+static char *put_str(char *p, const char *s)
+{
+    while (*s)
+        *p++ = *s++;
+    return p;
+}
+
+static char *put_ul(char *p, unsigned long v, unsigned width, char pad)
+{
+    /* 10 digits + padding to `width` can exceed a 12-byte buffer when width is
+     * large, and the "while (n < sizeof tmp)" guard then left n at 12 and the
+     * loop wrote past the end -- which is how "0:00:?" appeared on screen. */
+    char tmp[24];
+    unsigned n = 0, i;
+
+    do {
+        tmp[n++] = (char)('0' + (unsigned)(v % 10));
+        v /= 10;
+    } while (v && n < 20);
+    while (n < width && n < 20)
+        tmp[n++] = pad;
+    for (i = n; i; )
+        *p++ = tmp[--i];
+    *p = 0;
+    return p;
+}
+
+static char *put_2(char *p, unsigned v)
+{
+    *p++ = (char)('0' + (v / 10) % 10);
+    *p++ = (char)('0' + v % 10);
+    return p;
+}
+
+/* "2026-11-30 08:41" from the DOS date/time.  The DOS clock is what the machine
+ * actually believes, which is what an operator needs when the box has been off
+ * for a month -- a Windows SYSTEMTIME under DOS is the same value anyway. */
+static char *put_datetime(char *p, const struct dosdate_t *d,
+                          const struct dostime_t *tm)
+{
+    p = put_ul(p, d->year, 4, '0');
+    *p++ = '-';
+    p = put_2(p, d->month);
+    *p++ = '-';
+    p = put_2(p, d->day);
+    *p++ = ' ';
+    p = put_2(p, tm->hour);
+    *p++ = ':';
+    p = put_2(p, tm->minute);
+    *p = 0;
+    return p;
+}
+
+/* Every line the window shows is built here, so the same text can also go to
+ * T_INFO (a host can read what the operator sees). */
+
+static int status_line(unsigned which, char *out)
+{
+    char *p = out;
+
+    switch (which) {
+    case 0:                                     /* identity                  */
+        p = put_str(p, EXE_NAME " v");
+        p = put_ul(p, WINX_VERSION, 1, '0');       /* 3, not 03               */
+        p = put_str(p, "  built ");
+        p = put_str(p, WINX_BUILD);
+        break;
+
+    case 1:                                     /* port                      */
+        p = put_str(p, "Port ");
+        p = put_str(p, (v_base == 0x3F8) ? "COM1" :
+                       (v_base == 0x2F8) ? "COM2" :
+                       (v_base == 0x3E8) ? "COM3" :
+                       (v_base == 0x2E8) ? "COM4" : "?");
+        p = put_str(p, " 0x");
+        {
+            static const char hex[] = "0123456789ABCDEF";
+            *p++ = hex[(v_base >> 12) & 0xF];
+            *p++ = hex[(v_base >> 8) & 0xF];
+            *p++ = hex[(v_base >> 4) & 0xF];
+            *p++ = hex[v_base & 0xF];
+        }
+        p = put_str(p, " at ");
+        p = put_str(p, v_baud);
+        p = put_str(p, " baud, protocol ");
+        p = put_ul(p, WINX_VERSION, 1, '0');
+        break;
+
+    case 2: {                                   /* connection                */
+        int st = status_link_state();
+        p = put_str(p, "Host: ");
+        p = put_str(p, st == 2 ? "connected" :
+                       st == 1 ? "idle (no packets for "
+                               : "waiting for a host");
+        if (st == 1) {
+            unsigned long idle = (GetTickCount() - st_last_rx) / 1000UL;
+            p = put_ul(p, idle, 1, '0');
+            p = put_str(p, " s)");
+        }
+        break;
+    }
+
+    case 3:                                     /* activity                  */
+        p = put_str(p, st_activity_live ? "Doing: " : "Activity: ");
+        p = put_str(p, st_activity[0] ? st_activity : "nothing yet");
+        if (st_activity_live && st_activity_total) {
+            p = put_str(p, " ");
+            p = put_ul(p, st_activity_done, 1, '0');
+            p = put_str(p, "/");
+            p = put_ul(p, st_activity_total, 1, '0');
+        }
+        break;
+
+    case 4:                                     /* counters                  */
+        p = put_str(p, "Packets in ");
+        p = put_ul(p, st_rx_packets, 1, '0');
+        p = put_str(p, "  out ");
+        p = put_ul(p, st_tx_packets, 1, '0');
+        p = put_str(p, "  bad CRC ");
+        p = put_ul(p, st_crc_errors, 1, '0');
+        break;
+
+    case 5:                                     /* volume                    */
+        p = put_str(p, "Received ");
+        p = put_ul(p, st_rx_bytes, 1, '0');
+        p = put_str(p, " B, sent ");
+        p = put_ul(p, st_tx_bytes, 1, '0');
+        p = put_str(p, " B, peak ");
+        p = put_ul(p, st_peak_bps, 1, '0');
+        p = put_str(p, " B/s");
+        break;
+
+    default: {                                  /* this machine             */
+        /* Uptime comes from our own millisecond count, not GetTickCount():
+         * under Wine GetTickCount() returns a hosted value with a different
+         * base and the first version of this line printed "116:27:??" on a
+         * machine that had been up for twenty seconds. */
+        unsigned long up = st_uptime_ms / 1000UL;
+        unsigned ver = GetVersion();            /* 3.10 = 0x0A03             */
+        struct dosdate_t dd;
+        struct dostime_t dt;
+
+        _dos_getdate(&dd);
+        _dos_gettime(&dt);
+        p = put_str(p, "Up ");
+        p = put_ul(p, up / 3600UL, 1, '0');
+        *p++ = ':';
+        p = put_2(p, (unsigned)((up / 60UL) % 60UL));
+        *p++ = ':';
+        p = put_2(p, (unsigned)(up % 60UL));
+        p = put_str(p, "  loop ");
+        p = put_ul(p, st_polls, 1, '0');
+        p = put_str(p, "  raw ");
+        p = put_ul(p, st_rx_raw, 1, '0');
+        p = put_str(p, " B  clock ");
+        p = put_datetime(p, &dd, &dt);
+        p = put_str(p, "  Win ");
+        p = put_ul(p, (unsigned char)(ver & 0xFF), 1, '0');   /* 3 in 0x0A03 */
+        *p++ = '.';
+        p = put_2(p, (unsigned char)(ver >> 8));
+        p = put_str(p, (GetWinFlags() & WF_PMODE) ? " protected mode"
+                                                  : " real mode");
+        break;
+    }
+    }
+    if (p > out + STATUS_LINE_MAX - 1)      /* never overrun the caller      */
+        p = out + STATUS_LINE_MAX - 1;
+    *p = 0;
+    /* the length is returned rather than measured with strlen(): this is a
+     * large-model build, and a near strlen() applied to a far pointer reads the
+     * wrong segment, which showed up as junk glyphs after the end of the
+     * longest lines. */
+    return (int)(p - out);
+}
+
+/* --- window ------------------------------------------------------------- */
+
+/* File scope on purpose: a function-static string handed to TextOut() as a
+ * near LPSTR was rendered from the wrong segment (a black smear on line 4 and
+ * garbage tails on the longest lines), while the same string from a file-scope
+ * buffer drew correctly.  This is the one buffer the paint code hands to GDI. */
+static char paint_line[STATUS_LINE_MAX];
+static char paint_title[96];
+
+#define STATUS_CLASS "WinXStatus"
+#define ID_TIMER     1
+
+static void status_paint(HWND hWnd)
+{
+    PAINTSTRUCT ps;
+    HDC         hdc = BeginPaint(hWnd, &ps);
+    RECT        rc;
+    char *line = paint_line;
+    TEXTMETRIC  tm;
+    int         y, lh, i;
+
+    GetClientRect(hWnd, &rc);
+
+    /* Use the DC's own font; do NOT select SYSTEM_FIXED_FONT.
+     *
+     * Measured on this WfWg 3.11 and under Wine with a two-line test program:
+     * with the default DC font GetTextMetrics reports a height of 16 and
+     * TextOut renders correctly, but after
+     *   SelectObject(hdc, GetStockObject(SYSTEM_FIXED_FONT))
+     * the metrics come back NEGATIVE (h = -23) and every string -- even a plain
+     * literal -- is drawn as unrelated glyphs.  The stock font handle is not
+     * valid in this environment, so the proportional system font is used and
+     * the layout is derived from its measured width instead. */
+    GetTextMetrics(hdc, &tm);
+    if (tm.tmHeight <= 0 || tm.tmHeight > 64)   /* never trust nonsense      */
+        tm.tmHeight = 16;
+    if (tm.tmAveCharWidth <= 0 || tm.tmAveCharWidth > 64)
+        tm.tmAveCharWidth = 8;
+    lh = tm.tmHeight + 2;
+
+    /* Erase first.  WM_ERASEBKGND was suppressed on the assumption that the
+     * paint code covers every pixel; it does not, so a line that got shorter
+     * left the remains of the longer previous text behind -- the black smear on
+     * the activity line and the stray glyphs at the end of the long ones. */
+    FillRect(hdc, &rc, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    SetBkMode(hdc, TRANSPARENT);
+
+    for (i = 0; i < STATUS_LINES; i++) {
+        int len = status_line((unsigned)i, line);
+
+        y = 6 + i * lh;
+        /* the connection line is the one that matters at a glance */
+        if (i == 2 && status_link_state() == 0)
+            SetTextColor(hdc, RGB(160, 0, 0));
+        else
+            SetTextColor(hdc, RGB(0, 0, 0));
+        TextOut(hdc, 8, y, line, len);
+    }
+
+    /* progress bar for a running capture or transfer */
+    if (st_activity_live && st_activity_pct != ACT_NONE) {
+        int bx = 8, by = 6 + STATUS_LINES * lh + 4;
+        int bw = (rc.right - 16) > 40 ? (rc.right - 16) : 40;
+        RECT bar;
+
+        bar.left = bx; bar.top = by;
+        bar.right = bx + bw; bar.bottom = by + 14;
+        FrameRect(hdc, &bar, GetStockObject(BLACK_BRUSH));
+        bar.left++; bar.top++; bar.bottom--;
+        bar.right = bx + 1 + (int)((bw - 2) * st_activity_pct / 100);
+        FillRect(hdc, &bar, GetStockObject(BLACK_BRUSH));
+    }
+
+    EndPaint(hWnd, &ps);
+}
+
+long FAR PASCAL _export StatusProc(HWND hWnd, unsigned msg,
+                                   unsigned wParam, LONG lParam)
+{
+    (void)lParam;
     switch (msg) {
+    case WM_PAINT:
+        status_paint(hWnd);
+        return 0;
+    case WM_TIMER: {
+        /* The same text the window shows goes to WINX.DAT: on a machine with no
+         * monitor that is the only way to get it, and during development it is
+         * an exact oracle for what the window is asked to draw. */
+        int fh = _lcreat("WINX.DAT", 0);
+        if (fh >= 0) {
+            char line[STATUS_LINE_MAX];
+            int  i;
+            for (i = 0; i < STATUS_LINES; i++) {
+                _lwrite(fh, line,
+                        (unsigned)status_line((unsigned)i, line));
+                _lwrite(fh, "\r\n", 2);
+            }
+            _lclose(fh);
+        }
+        st_uptime_ms += 1000UL;          /* the timer is set to one second    */
+        if (v_hwnd)
+            InvalidateRect(hWnd, 0, FALSE);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 0;                        /* let Windows erase properly         */
     case WM_DESTROY:
         PostQuitMessage(0);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(hWnd);
+        return 0;
+    case WM_SIZE:
+        InvalidateRect(hWnd, 0, TRUE);
         return 0;
     }
     return DefWindowProc(hWnd, msg, wParam, lParam);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Entry point and message loop.                                             */
+/* ------------------------------------------------------------------------- */
+
 int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
                    LPSTR lpCmd, int nShow)
 {
     WNDCLASS wc;
-    HWND     hWnd;
     MSG      msg;
     int      running = 1;
+    HANDLE   timer;
+    char     line[STATUS_LINE_MAX];     /* only fed to status_line(), never
+                                         * handed to GDI                       */
 
+    (void)hPrev;
     (void)lpCmd;
-    (void)nShow;
 
-    if (!hPrev) {
-        wc.style         = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc   = WndProc;
-        wc.cbClsExtra    = 0;
-        wc.cbWndExtra    = 0;
-        wc.hInstance     = hInst;
-        wc.hIcon         = LoadIcon(0, IDI_APPLICATION);
-        wc.hCursor       = LoadCursor(0, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
-        wc.lpszMenuName  = 0;
-        wc.lpszClassName = szClass;
-        if (!RegisterClass(&wc))
-            return 0;
+    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc   = StatusProc;
+    wc.cbClsExtra    = 0;
+    wc.cbWndExtra    = 0;
+    wc.hInstance     = hInst;
+    wc.hIcon         = LoadIcon(0, IDI_APPLICATION);
+    wc.hCursor       = LoadCursor(0, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    wc.lpszMenuName  = 0;
+    wc.lpszClassName = STATUS_CLASS;
+    if (!RegisterClass(&wc))
+        return 0;
+
+    /* the title carries the build, so a window found on a real machine says
+     * which binary it is without clicking anything */
+    status_line(0, line);
+    {
+        char *d = paint_title;          /* CreateWindow keeps the pointer    */
+        const char *s = EXE_NAME " - serial-xfer  (";
+        while (*s) *d++ = *s++;
+        s = line;
+        while (*s) *d++ = *s++;
+        *d++ = ')';
+        *d = 0;
     }
 
-    hWnd = CreateWindow(szClass, szTitle, WS_OVERLAPPEDWINDOW,
-                        CW_USEDEFAULT, CW_USEDEFAULT, 400, 200,
-                        0, 0, hInst, 0);
-    if (!hWnd)
+    v_hwnd = CreateWindow(STATUS_CLASS, paint_title, WS_OVERLAPPEDWINDOW,
+                          CW_USEDEFAULT, CW_USEDEFAULT, 560, 210,
+                          0, 0, hInst, 0);
+    if (!v_hwnd)
         return 0;
-    ShowWindow(hWnd, nShow);
-    UpdateWindow(hWnd);
+    ShowWindow(v_hwnd, nShow == SW_SHOWMINNOACTIVE ? nShow : SW_SHOWNORMAL);
+    UpdateWindow(v_hwnd);
 
     uart_init();
     txn = txr = 0;
     rxn = 0;
     send_ack(0, 0, 0);              /* a lone ACK: the host sees us come up   */
+    status_done("waiting for the host");
+
+    /* one timer drives the whole display: the agent polls the UART thousands
+     * of times a second, and repainting that often would eat the CPU it needs
+     * to answer the host */
+    timer = SetTimer(v_hwnd, ID_TIMER, 1000, 0);
 
     while (running) {
         /* the cooperative part: handle every pending Windows message, then
@@ -859,10 +1329,14 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
         if (!running)
             break;
 
+        st_polls++;
         tx_drain();
         rx_poll();
         stream_poll();
     }
 
+    if (timer)
+        KillTimer(v_hwnd, ID_TIMER);
+    v_hwnd = 0;
     return msg.wParam;
 }
