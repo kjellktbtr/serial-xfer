@@ -171,3 +171,30 @@ Same release fixes two real failures found on the Pocket8086:
 Also: `pyproject.toml` gained the `screen = ["pillow"]` extra that README.md had
 been telling people to install since the first commit, and the test suites now
 assert "protocol v2 or newer" instead of hard-coding version 2.
+
+## 2026-11-30 00:40 — A restartable Windows bench for WINX.EXE (QEMU)
+
+`WINX.EXE` had only ever been run on the Pocket8086, where a wedged agent means
+a human walking over to power-cycle a real 8086. `tools/winx_bench.py` gives the
+same Windows runtime in QEMU/KVM — WfWg 3.11, COM1 on a Unix socket, monitor for
+screendump/`sendkey`, `down` as a reset button — plus an `inject` that copies
+`WINX.EXE` and an `AUTOEXEC.BAT` onto the image through `qemu-nbd`.
+
+Getting it to answer took four separate bugs, all documented in
+`docs/wiki/winx-bench.md`:
+
+- a socket given a timeout *before* `connect()` is non-blocking, so the connect
+  fails; QEMU's serial listener has a backlog of 1, and the failed attempt can
+  occupy it — the next client then connects and gets silence, which reads as
+  "agent dead, version 0";
+- `wait_for_agent()` returned a `Link` whose socket it had already closed, so
+  `info()` right after a successful version 3 reported 0;
+- `AUTOEXEC.BAT` written with LF instead of CRLF is executed by DOS as one line,
+  so `WIN` never started;
+- WfWg opens a modal "network was not started" dialog that keeps the foreground,
+  so `WINX.EXE` does not run until `sendkey ret`.
+
+With the bench working, the check found a real defect: `T_SCREEN` mode 0
+crashes `WINX.EXE` on a 1280x800 **24 bpp** guest display (an application-error
+dialog appears and the agent stops answering), so the capture path needs a
+depth/size cap, not just a memory budget.

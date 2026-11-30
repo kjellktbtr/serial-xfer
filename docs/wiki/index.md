@@ -41,5 +41,8 @@ Update this file whenever a wiki page is created or significantly changed.
 - [protocol-versioning.md](protocol-versioning.md) — Why T_VERSION=16 handshake instead of a hard protocol break; design rationale
 - [xc-tsr.md](xc-tsr.md) — Resident mode: design, measured failure, verdict (not supported in v1), fix path
 
+### Tools
+- [winx-bench.md](winx-bench.md) — `tools/winx_bench.py`: headless QEMU Windows 3.11 bench for WINX.EXE (sockets, monitor, sendkey, gotchas)
+
 ### GUI
 - [mountgui.md](mountgui.md) — `mountgui.py`: Tkinter mount control panel (LinkStatus, _MonitoredTransport, platform helpers, build_and_run)
