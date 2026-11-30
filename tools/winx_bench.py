@@ -351,6 +351,8 @@ class WinXBench:
         """
         sock = self._connect()
         link = host.Link(host.SocketTransport(sock), retries=3, timeout=8.0)
+        # a GDI capture takes seconds per band; the agent sends keepalives to
+        # restart this deadline, so it only has to cover the gap between two
         link.query_version()
         return BenchLink(link, sock)
 
@@ -387,6 +389,34 @@ class WinXBench:
                 self.dismiss(1)
             time.sleep(interval)
         return 0
+
+    def extract(self, remote_name: str, local: Path) -> Path:
+        """Copy a file out of the guest through qemu-nbd.
+
+        The guest must be stopped first: QEMU holds the image write lock, and a
+        running Windows would be caching the file anyway.
+        """
+        local = Path(local)
+        if self.running_pid():
+            raise RuntimeError("stop the bench first (`down`): the image is busy")
+        def run(c: str) -> None:
+            subprocess.run(c, shell=True, check=True)  # noqa: S602
+
+        run("sudo modprobe nbd max_part=8")
+        run(f"sudo qemu-nbd -c {NBD} {self.image}")
+        try:
+            time.sleep(1.5)
+            run("sudo mkdir -p /mnt/winxbench")
+            run(f"sudo mount {NBD}p1 /mnt/winxbench")
+            try:
+                src = f"/mnt/winxbench/{remote_name}"
+                run(f"sudo cp {src} {local}")
+            finally:
+                run("sync")
+                run("sudo umount /mnt/winxbench")
+        finally:
+            run(f"sudo qemu-nbd -d {NBD}")
+        return local
 
     def up(self) -> WinXBench:
         self.start()
@@ -439,20 +469,36 @@ class WinXBench:
             ok("geometry report", geo.startswith(b"win ") and b"x" in geo,
                geo.decode("latin1", "replace"))
 
-            page, status = link.screen(9)        # the B800 text page
-            ok("text page is 4000 bytes", len(page) == 4000 and status == 0,
-               f"{len(page)} B, status {status}")
+            # mode 9 reads 0xB8000000, which is a real-mode far pointer: a
+            # protected-mode Windows must refuse it instead of faulting.
+            page, status = link.screen(9)
+            if len(page) == 4000 and status == 0:
+                ok("mode 9 text page", True, "4000 B (real-mode Windows)")
+            else:
+                ok("mode 9 refused, not fatal", page.startswith(b"ERR"),
+                   page.decode("latin1", "replace").strip())
+                ok("still answering after mode 9", link.query_version() == 3)
 
             rep, status = link.screen(0)         # GDI capture to SHOT.RLE
             text = rep.decode("latin1", "replace").strip()
             print(f"capture: {text} (status {status})")
             # the agent can only *report* the file: it has no file API yet, so
             # the host cannot fetch SHOT.RLE until T_PREAD/download are added.
-            ok("capture produced a file", text.startswith("WXR1 SHOT.RLE"),
+            ok("capture produced a file", text.startswith("WXR2 SHOT.RLE"),
                text)
             if m := re.search(r"(\d+)B", text):
                 ok("capture is smaller than a raw frame", int(m.group(1)) < 153600,
                    f"{int(m.group(1)):,} B")
+
+            # an unimplemented type must be NAKed, not empty-ACKed: an ACK makes
+            # an unsupported request look like a successful no-op.
+            if link.proto_version >= 3:
+                try:
+                    link.xact(host.T_PREAD, b"\0\0\0\0\x01\0TEST.TXT")
+                    ok("unsupported type is NAKed", False, "got an ACK")
+                except OSError:
+                    ok("unsupported type is NAKed", True)
+                ok("still answering after a NAK", link.query_version() == 3)
 
         if shot:
             ok("screendump via monitor", self.screendump(Path(shot)), str(shot))
@@ -478,6 +524,9 @@ def main(argv: list[str]) -> int:
     p_shot.add_argument("output")
     p_key = sub.add_parser("key", help="send keystrokes to the guest")
     p_key.add_argument("keys", nargs="+")
+    p_ex = sub.add_parser("extract", help="copy a file out of the image")
+    p_ex.add_argument("remote", help="file name in the guest root (C:\\NAME)")
+    p_ex.add_argument("local")
     p_inj = sub.add_parser("inject", help="copy WINX.EXE + AUTOEXEC onto the image")
     p_inj.add_argument("--image", default=None)
     p_inj.add_argument("--exe", default=None)
@@ -496,6 +545,10 @@ def main(argv: list[str]) -> int:
         bench.inject(Path(args.image) if args.image else None,
                      Path(args.exe) if args.exe else None)
         print("injected")
+        return 0
+
+    if args.cmd == "extract":
+        print("wrote", bench.extract(args.remote, Path(args.local)))
         return 0
 
     if args.cmd in ("status", "up"):

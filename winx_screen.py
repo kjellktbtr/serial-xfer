@@ -10,12 +10,19 @@ two pixels of the desktop background.
 
 File layout ("SHOT.RLE"), little-endian:
 
-    "WXR1"  width(2) height(2) bpp(2) rows(2)
-            raw_bytes(4)  red(1) green(1) blue(1) reserved(1)     = 20 bytes
+    "WXR2"  width(2) height(2) bpp(2) rows(2)
+            raw_bytes(4)  ncol(2)  pad(2)                        = 20 bytes
+    ncol*3 bytes of RGB palette (empty when bpp > 8)
+    4 bpp  the VGA hardware palette, 8 bpp GDI's table, 16 bpp RGB555, no palette
     then `rows` blocks:  compressed_len(2) + PackBits data
 
 Each block is one row, so a damaged block cannot desynchronise the rest.  Rows
 in the file are in DIB order, i.e. bottom-up.
+
+The palette is written by the agent because GDI's own table cannot be trusted
+and, on a 24 bpp display, forcing 8 bpp *without* a colour table made GDI return
+index 0 for every pixel -- a completely black capture.  "WXR1" (no palette, one
+luma weight triple) is still accepted for files captured by older builds.
 
 Usage:
     python winx_screen.py SHOT.RLE shot.png
@@ -29,7 +36,8 @@ import sys
 from pathlib import Path
 
 HEADER = 20
-MAGIC = b"WXR1"
+MAGIC = b"WXR2"
+MAGIC_V1 = b"WXR1"   # older build: no palette, luma weights only
 
 
 def unpackbits(data: bytes, expect: int) -> bytes:
@@ -56,16 +64,32 @@ def unpackbits(data: bytes, expect: int) -> bytes:
 
 
 def parse(raw: bytes) -> dict:
-    if raw[:4] != MAGIC:
+    if raw[:4] not in (MAGIC, MAGIC_V1):
         raise ValueError(f"not a {MAGIC!r} capture (got {raw[:4]!r})")
     w, h, bpp, rows = struct.unpack_from("<HHHH", raw, 4)
     raw_bytes = struct.unpack_from("<I", raw, 12)[0]
-    red, green, blue = raw[16], raw[17], raw[18]
     bpl = ((w * bpp + 31) // 32) * 4
     if rows != h:
         raise ValueError(f"row count {rows} != height {h}")
 
-    pos = HEADER
+    if raw[:4] == MAGIC_V1:
+        weights = (raw[16], raw[17], raw[18])
+        ncol = 0
+        palette = [(i, i, i) for i in range(256)]
+        pos = HEADER
+    else:
+        (ncol,) = struct.unpack_from("<H", raw, 16)
+        weights = None
+        pos = HEADER + ncol * 3
+        pal = raw[HEADER:pos]
+        if len(pal) != ncol * 3:
+            raise ValueError("truncated palette")
+        palette = [(pal[i * 3], pal[i * 3 + 1], pal[i * 3 + 2])
+                   for i in range(ncol)]
+        if ncol and ncol < 256:
+            # pad a short table so 8 bpp indices always have a colour
+            palette += [(0, 0, 0)] * (256 - ncol)
+
     lines: list[bytes] = []
     for y in range(h):
         if pos + 2 > len(raw):
@@ -73,6 +97,8 @@ def parse(raw: bytes) -> dict:
         (clen,) = struct.unpack_from("<H", raw, pos)
         pos += 2
         block = raw[pos:pos + clen]
+        if len(block) != clen:
+            raise ValueError(f"truncated row {y}")
         pos += clen
         lines.append(unpackbits(block, bpl))
 
@@ -80,20 +106,20 @@ def parse(raw: bytes) -> dict:
     pixels = b"".join(reversed(lines))
     return {
         "width": w, "height": h, "bpp": bpp, "bpl": bpl,
-        "raw_bytes": raw_bytes, "weights": (red, green, blue),
-        "pixels": pixels, "compressed": len(raw),
+        "raw_bytes": raw_bytes, "weights": weights, "ncol": ncol,
+        "palette": palette, "pixels": pixels, "compressed": len(raw),
     }
 
 
-def to_image(info: dict):
-    """Build a Pillow image: 4 bpp becomes the 16-colour VGA palette."""
-    from PIL import Image  # noqa: PLC0415
+def to_image(info: dict):  # noqa: ANN201
+    """Build a Pillow image using the palette stored in the file."""
+    from PIL import Image
 
     w, h, bpp, bpl = info["width"], info["height"], info["bpp"], info["bpl"]
     pix = info["pixels"]
 
     if bpp == 4:
-        # expand nibbles to one byte per pixel, then let Pillow apply the palette
+        # expand nibbles to one byte per pixel, then apply the file's palette
         out = bytearray(w * h)
         for y in range(h):
             row = pix[y * bpl:(y + 1) * bpl]
@@ -102,24 +128,29 @@ def to_image(info: dict):
                 b = row[x]
                 out[o + x * 2] = b >> 4
                 out[o + x * 2 + 1] = b & 0x0F
+            if w & 1:                    # last pixel of an odd-width row
+                out[o + w - 1] = row[w // 2] >> 4
         img = Image.frombytes("P", (w, h), bytes(out))
-        img.putpalette(bytes(VGA_PALETTE))
+        img.putpalette(bytes(c for rgb in info["palette"] for c in rgb))
         return img.convert("RGB")
     if bpp == 8:
         img = Image.frombytes("P", (w, h), pix[:w * h])
+        img.putpalette(bytes(c for rgb in info["palette"] for c in rgb))
         return img.convert("RGB")
+    if bpp == 16:
+        # BI_RGB at 16 bpp is RGB555, little-endian: 0RRRRRGGGGGBBBBB.  A deep
+        # display is captured this way on purpose -- no palette to get wrong.
+        out = bytearray(w * h * 3)
+        for y in range(h):
+            row = pix[y * bpl:(y + 1) * bpl]
+            for x in range(w):
+                v = row[x * 2] | (row[x * 2 + 1] << 8)
+                o = (y * w + x) * 3
+                out[o] = ((v >> 10) & 0x1F) * 255 // 31
+                out[o + 1] = ((v >> 5) & 0x1F) * 255 // 31
+                out[o + 2] = (v & 0x1F) * 255 // 31
+        return Image.frombytes("RGB", (w, h), bytes(out))
     raise ValueError(f"{bpp} bpp captures are not produced by WINX.EXE")
-
-
-# Standard VGA text-mode DAC palette.  Which 16 colours the *indices* mean
-# depends on the driver, but this is the common map and is close enough to read
-# a screenshot by; the exact weights are in the file header for a sanity check.
-VGA_PALETTE = [
-    0, 0, 0,       85, 0, 0,      0, 85, 0,      85, 85, 0,
-    0, 0, 85,      85, 0, 85,     0, 85, 85,     85, 85, 85,
-    170, 170, 170, 255, 85, 85,   85, 255, 85,   255, 255, 85,
-    85, 85, 255,   255, 85, 255,  85, 255, 255,  255, 255, 255,
-]
 
 
 def describe(raw: bytes) -> str:

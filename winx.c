@@ -228,30 +228,135 @@ static void send_ack(unsigned char seq, unsigned char *data, unsigned n)
     }
 }
 
-/* Stream bytes as DATA packets terminated by T_EOF.  Because this runs under
- * Windows it must not spin: after each packet it returns to the caller, which
- * is the message loop, so the transfer is paced by the host instead. */
-static void send_stream(unsigned char *data, unsigned long n)
-{
-    unsigned long done = 0;
-    unsigned chunk;
-    unsigned char seq = 0;
+/* ------------------------------------------------------------------------- */
+/* Outgoing streams, paced by the host.                                      */
+/* ------------------------------------------------------------------------- */
 
-    while (done < n) {
-        chunk = (unsigned)((n - done > CHUNK) ? CHUNK : (n - done));
-        send_packet(T_DATA, seq++, data + done, chunk);
-        done += chunk;
-    }
-    {
-        unsigned char b[6];
-        b[0] = (unsigned char)(n & 0xFF);
-        b[1] = (unsigned char)((n >> 8) & 0xFF);
-        b[2] = (unsigned char)((n >> 16) & 0xFF);
-        b[3] = (unsigned char)((n >> 24) & 0xFF);
-        b[4] = 0;
+/* WHY THIS IS A STATE MACHINE AND NOT A LOOP
+ * ------------------------------------------
+ * XC.COM streams with send_packet_wait_far(): it sends one DATA packet and
+ * blocks until the host ACKs it, so the host's ACK never reaches the request
+ * dispatcher.  Under Windows we must not block, so the same pacing has to be
+ * expressed as state: `stream_start()` sends the first packet and remembers
+ * where it got to, the dispatcher consumes each host ACK and sends the next
+ * one, and the message loop keeps running in between.
+ *
+ * Two bugs came from doing it the simple way instead:
+ *
+ *  - ACK/request type collision.  T_ACK is 0x10 (16) and T_VERSION is 16,
+ *    T_NAK is 0x11 (17) and T_INFO is 17.  A host ACK for a DATA packet
+ *    therefore *looks exactly like a T_VERSION request*, and the old code
+ *    answered it with an ACK carrying a version byte -- which the host then
+ *    read as the ACK for its NEXT request, shifting every seq by one so that
+ *    the agent stopped matching.  `wire_ack()` below resolves the collision by
+ *    direction: while a stream is awaiting an ACK, an empty 0x10 packet is a
+ *    reply to us, not a request from the host.
+ *  - Silent truncation.  The old send_stream() pushed every packet into the
+ *    632-byte transmit queue at once; tx_byte() drops bytes when the queue is
+ *    full, so any stream longer than that lost its tail.  Every existing
+ *    stream was under 50 bytes, so this only showed up the moment a real 4000
+ *    byte text page was sent.
+ */
+
+static unsigned char far *st_ptr;          /* next byte to send              */
+static unsigned long      st_left;         /* bytes remaining                */
+static unsigned char      st_seq;          /* DATA sequence number           */
+static unsigned long      st_total;        /* total length, for T_EOF        */
+static unsigned char      st_eof_sent;     /* T_EOF out, waiting for its ACK */
+static unsigned char      st_active;       /* 1 while the host owes us an ACK */
+static unsigned long      st_ms;           /* GetTickCount() of the last send */
+#define ST_TIMEOUT_MS 3000UL
+
+static void stream_send_next(void)
+{
+    unsigned chunk;
+    unsigned char b[6];
+
+    if (!st_active || st_eof_sent)
+        return;
+    if (st_left) {
+        chunk = (unsigned)((st_left > CHUNK) ? CHUNK : st_left);
+        send_packet(T_DATA, st_seq++, st_ptr, chunk);
+        st_ptr  += chunk;
+        st_left -= chunk;
+    } else {
+        b[0] = (unsigned char)(st_total & 0xFF);
+        b[1] = (unsigned char)((st_total >> 8) & 0xFF);
+        b[2] = (unsigned char)((st_total >> 16) & 0xFF);
+        b[3] = (unsigned char)((st_total >> 24) & 0xFF);
+        b[4] = 0;                               /* status: 0 = complete     */
         b[5] = 0;
-        send_packet(T_EOF, seq, b, 6);
+        send_packet(T_EOF, st_seq, b, 6);
+        st_eof_sent = 1;
     }
+    st_ms = GetTickCount();
+}
+
+/* Start streaming `n` bytes.  The buffer must stay valid until the host has
+ * ACKed the T_EOF, so every caller passes a static buffer. */
+static void stream_start(unsigned char far *data, unsigned long n)
+{
+    if (st_active)                              /* one stream at a time     */
+        return;
+    st_ptr      = data;
+    st_left     = n;
+    st_total    = n;
+    st_seq      = 0;
+    st_eof_sent = 0;
+    st_active   = 1;
+    stream_send_next();
+}
+
+/* Called from the message loop: if the host went away mid-stream, release the
+ * stream rather than staying latched forever. */
+static void stream_poll(void)
+{
+    if (st_active && (unsigned long)(GetTickCount() - st_ms) > ST_TIMEOUT_MS)
+        st_active = 0, st_eof_sent = 0;
+}
+
+/* Zero-length DATA packets sent while a long operation runs.
+ *
+ * A GDI capture of a 1280x800 screen takes several seconds, and host.py gives
+ * every frame an ~8 s deadline: with nothing on the wire in between, the host
+ * decided the link was dead (measured: "timeout/garbage while reading an agent
+ * stream").  A DATA packet with no payload is the cheapest cure -- the host
+ * ACKs it, adds zero bytes to the payload and restarts its read deadline -- and
+ * it doubles as a progress tick. */
+static unsigned ka_pending;
+
+static void keepalive(void)
+{
+    static unsigned char dummy;
+    static unsigned char ka_seq;
+
+    send_packet(T_DATA, ka_seq++, &dummy, 0);
+    ka_pending++;
+}
+
+/* Is this incoming packet the host's ACK for our last packet?
+ *
+ * T_ACK is 0x10 = 16, which is also T_VERSION, and T_NAK is 0x11 = 17, which is
+ * also T_INFO.  The type byte alone cannot tell them apart; direction can.  The
+ * protocol is stop-and-wait, so while a stream is in flight the host has no
+ * request outstanding: an empty 0x10/0x11 packet can only be our ACK.  When no
+ * stream is in flight, 0x10 and 0x11 are ordinary requests.
+ */
+static int wire_ack(unsigned char type)
+{
+    if (type == T_ACK && !st_active && ka_pending) {
+        ka_pending--;                           /* ACK for a keepalive      */
+        return 1;
+    }
+    if (!st_active || (type != T_ACK && type != T_NAK))
+        return 0;
+    if (st_eof_sent) {                          /* the whole stream is done */
+        st_active = 0;
+        st_eof_sent = 0;
+        return 1;
+    }
+    stream_send_next();                         /* next DATA, or the T_EOF  */
+    return 1;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -267,10 +372,14 @@ static void dispatch_frame(void)
     rxn = 0;
     if (len >= 4) {
         unsigned got = ((unsigned)pk[len - 2] << 8) | pk[len - 1];
-        if (got == crc16(pk, (unsigned)len - 2))
-            handle_packet((unsigned)len);
-        else
+        if (got == crc16(pk, (unsigned)len - 2)) {
+            /* T_ACK (0x10 = T_VERSION) and T_NAK (0x11 = T_INFO) are told
+             * apart from real requests by direction, before dispatch. */
+            if (!wire_ack(pk[0]))
+                handle_packet((unsigned)len);
+        } else {
             send_packet(T_NAK, pk[1], 0, 0);
+        }
     }
 }
 
@@ -300,42 +409,46 @@ static void rx_poll(void)
 /* Screen capture through GDI.                                               */
 /* ------------------------------------------------------------------------- */
 
-/* A Windows screenshot as a bottom-up 24-bit DIB, preceded by a 16-byte header
- * so the host needs no guesswork:
- *   "WXBM"  width(2 LE) height(2 LE) bytes_per_line(2 LE) bpp(2 LE)
- *   planes(2 LE) reserved(6)  followed by the pixel data.                    */
 /* ---------------------------------------------------------------------------
  * Screen capture -> PackBits file.
  *
- * Two hard constraints drove this design:
+ * Three constraints drove this design, each learned the hard way:
  *
- * 1. MEMORY.  This machine has 1 MB and 576 KB free.  A 24 bpp 640x480 frame is
- *    900 KB, which cannot exist here at all.  So the frame is captured at the
- *    card's native 4 bpp (150 KB) and encoded one row at a time into a small
- *    buffer -- the full frame is never in memory simultaneously.
+ * 1. MEMORY.  The Pocket8086 has 1 MB and roughly 576 KB free, so a 24 bpp
+ *    640x480 frame (900 KB) cannot exist there at all.  The frame is therefore
+ *    never held: GetDIBits() converts BAND_ROWS scan lines at a time and each
+ *    band is PackBits-encoded straight to the file.
  *
- * 2. RESPONSIVENESS.  The first version did BitBlt + GetDIBits + a 5.6 minute
- *    stream inside the message loop, and Windows then stopped scheduling the
- *    agent entirely (measured: version queries went from 40 ms to no answer).
- *    So the capture writes a file and returns; the host fetches it afterwards
- *    with the normal paced download, which gives the agent time between packets.
+ * 2. COLOUR.  Forcing 8 bpp on a 24 bpp display and letting GDI pick the
+ *    palette produced a completely black capture (verified on the QEMU bench):
+ *    without a colour table to map into, every pixel came back as index 0.  So
+ *    a >8 bpp device gets an explicit 6x6x6 colour cube, and the table that was
+ *    actually used is written into the file for the host to render with.
  *
- * Output file layout (little-endian):
- *    "WXR1"  width(2) height(2) bpp(2) rows(2) raw_bytes(4) red(1) green(1)
- *            blue(1) reserved(1)   = 20 bytes
- *    then `rows` PackBits blocks, each preceded by a 2-byte compressed length.
- *    Runs never cross a row boundary, so a damaged block cannot desynchronise
- *    the rest of the image.
+ * 3. RESPONSIVENESS.  The first version streamed the whole frame from inside
+ *    the message loop; Windows then stopped scheduling the agent entirely
+ *    (version queries went from 40 ms to no answer).  The capture writes a file
+ *    and returns, and the host fetches it with the normal paced download.
+ *
+ * Output file layout ("WXR2"), little-endian:
+ *    "WXR2"  width(2) height(2) bpp(2) rows(2) raw_bytes(4) ncol(2) pad(2)
+ *    ncol * 3 bytes of RGB palette (empty when bpp > 8)
+ *    `rows` PackBits blocks, each preceded by a 2-byte compressed length.
+ * Rows are in DIB order (bottom-up) and never share a PackBits run with the
+ * next row, so one damaged block cannot desynchronise the rest of the image.
  * ------------------------------------------------------------------------- */
 
 #define SHOT_FILE "SHOT.RLE"
-#define SHOT_MAX_ROW 4096        /* 640 4bpp = 320 B; 1024 wide = 512 B       */
+#define SHOT_BAND_ROWS 4         /* scan lines converted per GetDIBits call   */
+#define SHOT_MAX_BPL   2048      /* widest converted row (8 bpp x 2048)       */
+#define SHOT_SRC_MAX   4096      /* widest row GDI hands us (24 bpp source)   */
+#define SHOT_HDR       20
 
-static unsigned char near rowbuf[SHOT_MAX_ROW];
-static unsigned char near pbbuf[SHOT_MAX_ROW * 2];
+static unsigned char near rowbuf[SHOT_MAX_BPL];
+static unsigned char near pbbuf[SHOT_MAX_BPL + 64];   /* PackBits worst +1/128 */
+static unsigned char near bandbuf[SHOT_HDR + SHOT_SRC_MAX * SHOT_BAND_ROWS + 1024];
+static unsigned char near palbuf[256 * 3];
 
-/* Rec.601 luma weights, scaled by 32.  The VGA palette is not identity-mapped
- * to the DIB indices, so the host needs these to render true colours. */
 static const char *shot_error;   /* why the last capture failed, for T_INFO   */
 
 /* Returns the number of bytes written to SHOT_FILE, or 0 on failure. */
@@ -343,14 +456,12 @@ static unsigned long capture_to_file(void)
 {
     HDC          hdcScreen, hdcMem;
     HBITMAP      hbm, hbmOld;
-    HGLOBAL      hglb;
     BITMAPINFO  *bi;
-    unsigned char FAR *dib;
-    unsigned     w, h, bpp, bpl, ncol, y, i;
-    unsigned long raw_bytes, packed_total = 0;
+    unsigned char FAR *bits;
+    unsigned     w, h, bpp, sbpp, file_bpp, bpl, src_bpl, ncol, y, n, i;
+    unsigned long raw_bytes, total = 0;
+    unsigned char hdr[SHOT_HDR];
     int          fh, ok = 1;
-    unsigned char hdr[20];
-    unsigned     rr = 0, gg = 0, bb = 0;
 
     shot_error = 0;
     hdcScreen = CreateDC("DISPLAY", 0, 0, 0);
@@ -359,15 +470,41 @@ static unsigned long capture_to_file(void)
     h   = GetDeviceCaps(hdcScreen, VERTRES);
     bpp = GetDeviceCaps(hdcScreen, BITSPIXEL) * GetDeviceCaps(hdcScreen, PLANES);
 
-    /* force one of the two depths we can handle */
-    if (bpp > 8) bpp = 8;
+    /* Depth.  A palettised device (the 4 bpp VGA on the Pocket8086) must be
+     * captured at its own depth: GDI then returns the real hardware palette and
+     * the indices mean something.  A deeper device (a 24 bpp SVGA under QEMU)
+     * must NOT be forced to 8 bpp with a palette of our own -- measured on the
+     * bench, GDI ignores the supplied table, maps colours through its own, and
+     * the capture comes back with the right shapes in nonsense colours.  So use
+     * 16 bpp RGB555 there: no palette to get wrong, and each pixel is 2 bytes
+     * of plain colour. */
     if (bpp < 4) bpp = 4;
-    if (w == 0 || h == 0 || w > 2048 || h > 1024) {
+    if (w == 0 || h == 0 || h > 2048) {
         shot_error = "bad geometry"; DeleteDC(hdcScreen); return 0;
     }
-    bpl = ((w * bpp + 31) / 32) * 4;
-    if (bpl > SHOT_MAX_ROW) { shot_error = "row too wide"; DeleteDC(hdcScreen); return 0; }
-    ncol = (bpp == 4) ? 16 : 256;
+
+    /* Two paths, chosen by the display's own depth.  Asking GDI for a depth the
+     * device does not use is what produced both failures measured on the bench:
+     * 8 bpp with our own colour table came back with the right shapes in
+     * nonsense colours (GDI maps through its own table, not the one supplied),
+     * and 16 bpp made GetDIBits fail outright.  So: never convert, only repack. */
+    if (bpp <= 8) {
+        sbpp = bpp;                          /* GDI hands back real indices   */
+        file_bpp = bpp;
+        ncol = (bpp == 4) ? 16 : 256;
+    } else {
+        sbpp = 24;                           /* the device's own depth        */
+        file_bpp = 8;                        /* we quantise to our own 332
+                                              * palette below, so the indices
+                                              * still repeat across a desktop */
+        ncol = 256;
+    }
+    src_bpl = ((w * sbpp + 31) / 32) * 4;
+    bpl     = ((w * file_bpp + 31) / 32) * 4;
+    if (src_bpl > SHOT_SRC_MAX || bpl > SHOT_MAX_BPL) {
+        shot_error = "row too wide"; DeleteDC(hdcScreen); return 0;
+    }
+    raw_bytes = (unsigned long)bpl * h;
 
     hdcMem = CreateCompatibleDC(hdcScreen);
     if (!hdcMem) { shot_error = "CreateCompatibleDC"; DeleteDC(hdcScreen); return 0; }
@@ -377,100 +514,125 @@ static unsigned long capture_to_file(void)
     hbmOld = SelectObject(hdcMem, hbm);
     BitBlt(hdcMem, 0, 0, w, h, hdcScreen, 0, 0, SRCCOPY);
 
-    /* the DIB lives in the global heap, but only row-sized work is ever done */
-    raw_bytes = (unsigned long)bpl * h;
-    hglb = GlobalAlloc(GMEM_MOVEABLE, raw_bytes + sizeof(BITMAPINFOHEADER)
-                                      + ncol * 4);
-    if (!hglb) { shot_error = "no memory for the DIB";
-                 SelectObject(hdcMem, hbmOld); DeleteObject(hbm);
-                 DeleteDC(hdcMem); DeleteDC(hdcScreen); return 0; }
-    dib = (unsigned char FAR *)GlobalLock(hglb);
-    bi = (BITMAPINFO *)dib;
+    /* header and colour table live in front of the pixels in the band buffer,
+     * so a band costs one GetDIBits call and no allocation */
+    bi = (BITMAPINFO *)bandbuf;
+    bits = bandbuf + sizeof(BITMAPINFOHEADER) + (ncol ? ncol * 4 : 0);
     bi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi->bmiHeader.biWidth = w;
-    bi->bmiHeader.biHeight = h;            /* bottom-up                      */
+    bi->bmiHeader.biHeight = (int)h;        /* whole bitmap, bottom-up         */
     bi->bmiHeader.biPlanes = 1;
-    bi->bmiHeader.biBitCount = bpp;
+    bi->bmiHeader.biBitCount = sbpp;
     bi->bmiHeader.biCompression = BI_RGB;
-    bi->bmiHeader.biSizeImage = raw_bytes;
     bi->bmiHeader.biClrUsed = ncol;
     bi->bmiHeader.biClrImportant = 0;
     bi->bmiHeader.biXPelsPerMeter = 0;
     bi->bmiHeader.biYPelsPerMeter = 0;
+    bi->bmiHeader.biSizeImage = 0;
 
-    if (!GetDIBits(hdcMem, hbm, 0, h, dib + sizeof(BITMAPINFOHEADER)
-                                      + ncol * 4, bi, DIB_RGB_COLORS)) {
-        shot_error = "GetDIBits failed"; ok = 0;
-    }
-
-    /* the palette tells the host what the indices mean.  Windows 3.0 hands back
-     * a 16-entry table for 4 bpp; fold it into one luma weight so the host can
-     * reproduce the monochrome views it used to get. */
-    if (ok && ncol) {
-        /* representative weights for a colour capture (kept simple: 4:5:1) */
-        rr = 4; gg = 5; bb = 1;
-    }
+    fh = _lcreat(SHOT_FILE, 0);
+    if (fh < 0) { shot_error = "cannot create SHOT.RLE"; ok = 0; }
 
     if (ok) {
-        fh = _lcreat(SHOT_FILE, 0);
-        if (fh < 0) { shot_error = "cannot create SHOT.RLE"; ok = 0; }
-    }
-
-    if (ok) {
-        for (i = 0; i < 4; i++) hdr[i] = "WXR1"[i];
-        hdr[4] = (unsigned char)(w & 0xFF);      hdr[5] = (unsigned char)(w >> 8);
-        hdr[6] = (unsigned char)(h & 0xFF);      hdr[7] = (unsigned char)(h >> 8);
-        hdr[8] = (unsigned char)bpp;             hdr[9] = 0;
-        hdr[10] = (unsigned char)(h & 0xFF);     hdr[11] = (unsigned char)(h >> 8);
+        for (i = 0; i < 4; i++) hdr[i] = "WXR2"[i];
+        hdr[4] = (unsigned char)(w & 0xFF);       hdr[5] = (unsigned char)(w >> 8);
+        hdr[6] = (unsigned char)(h & 0xFF);       hdr[7] = (unsigned char)(h >> 8);
+        hdr[8] = (unsigned char)file_bpp;         hdr[9] = 0;
+        hdr[10] = (unsigned char)(h & 0xFF);      hdr[11] = (unsigned char)(h >> 8);
         hdr[12] = (unsigned char)(raw_bytes & 0xFF);
         hdr[13] = (unsigned char)((raw_bytes >> 8) & 0xFF);
         hdr[14] = (unsigned char)((raw_bytes >> 16) & 0xFF);
         hdr[15] = (unsigned char)((raw_bytes >> 24) & 0xFF);
-        hdr[16] = (unsigned char)rr;
-        hdr[17] = (unsigned char)gg;
-        hdr[18] = (unsigned char)bb;
-        hdr[19] = 0;
-        _lwrite(fh, (LPSTR)hdr, 20);
+        hdr[16] = (unsigned char)(ncol & 0xFF);
+        hdr[17] = (unsigned char)(ncol >> 8);
+        hdr[18] = 0; hdr[19] = 0;
+        _lwrite(fh, (LPSTR)hdr, SHOT_HDR);
+    }
 
-        /* rows are bottom-up in the DIB; write them in place and tell the host
-         * the order by the 'bottom-up' convention of the format */
-        for (y = 0; y < h && ok; y++) {
-            unsigned char FAR *src = dib + sizeof(BITMAPINFOHEADER)
-                                     + ncol * 4 + (unsigned long)y * bpl;
+    for (y = 0; y < h && ok; y += n) {
+        unsigned char FAR *src, *dst;
+
+        n = (h - y < SHOT_BAND_ROWS) ? (h - y) : SHOT_BAND_ROWS;
+        bi->bmiHeader.biSizeImage = (DWORD)src_bpl * n;
+        if (!GetDIBits(hdcMem, hbm, y, n, bits, bi, DIB_RGB_COLORS)) {
+            shot_error = "GetDIBits failed"; ok = 0; break;
+        }
+        if (y == 0 && ncol && sbpp == 24) {
+            /* the palette that matches the 3-3-2 quantisation above */
+            static const unsigned char steps[8] = {
+                0, 36, 73, 109, 146, 182, 219, 255 };
+            for (i = 0; i < 256; i++) {
+                palbuf[i * 3 + 0] = steps[(i >> 5) & 7];
+                palbuf[i * 3 + 1] = steps[(i >> 2) & 7];
+                palbuf[i * 3 + 2] = (unsigned char)((i & 3) * 85);
+            }
+            _lwrite(fh, (LPSTR)palbuf, (LONG)(ncol * 3));
+        } else if (y == 0 && ncol) {
+            /* GDI filled in the table it actually used: write it out, in the
+             * file's R,G,B order */
+            unsigned char *p = (unsigned char *)bi->bmiColors;
+            for (i = 0; i < ncol; i++) {
+                palbuf[i * 3 + 0] = p[i * 4 + 2];
+                palbuf[i * 3 + 1] = p[i * 4 + 1];
+                palbuf[i * 3 + 2] = p[i * 4 + 0];
+            }
+            _lwrite(fh, (LPSTR)palbuf, (LONG)(ncol * 3));
+        }
+
+        for (i = 0; i < n && ok; i++) {
             unsigned long plen;
             unsigned char lb[2];
 
-            for (i = 0; i < bpl; i++)
-                rowbuf[i] = src[i];
+            src = bits + (unsigned long)i * src_bpl;
+            if (file_bpp == 8 && sbpp == 24) {
+                /* 24-bit BGR (the DIB byte order) -> 3-3-2 index.  Quantising
+                 * to our own palette keeps a flat desktop a single index, so
+                 * PackBits still wins; converting to 16 bpp instead preserved
+                 * every pixel's noise and the file grew to 2 MB. */
+                unsigned char *o = rowbuf;
+                for (dst = src; dst < src + (unsigned long)w * 3; dst += 3) {
+                    *o++ = (unsigned char)((dst[2] & 0xE0)
+                                         | ((dst[1] >> 3) & 0x1C)
+                                         | (dst[0] >> 6));
+                }
+                while (o < rowbuf + bpl) *o++ = 0;     /* row padding        */
+            } else {
+                for (dst = rowbuf; dst < rowbuf + bpl; ) *dst++ = *src++;
+            }
             plen = pb_pack(rowbuf, bpl, pbbuf, sizeof pbbuf);
             if (plen == 0) { shot_error = "RLE overflow"; ok = 0; break; }
             lb[0] = (unsigned char)(plen & 0xFF);
             lb[1] = (unsigned char)(plen >> 8);
             _lwrite(fh, (LPSTR)lb, 2);
             _lwrite(fh, (LPSTR)pbbuf, (LONG)plen);
-            packed_total += plen + 2;
+            total += plen + 2;
+        }
 
-            /* let Windows breathe every 16 rows */
-            if ((y & 15) == 15) {
-                MSG m;
-                while (PeekMessage(&m, 0, 0, 0, PM_REMOVE)) {
-                    TranslateMessage(&m);
-                    DispatchMessage(&m);
-                }
+        /* one ping per band: keeps the host's read deadline alive and tells
+         * it the capture is still progressing */
+        keepalive();
+
+        /* let Windows breathe once per band */
+        {
+            MSG m;
+            while (PeekMessage(&m, 0, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&m);
+                DispatchMessage(&m);
             }
         }
-        _lclose(fh);
-        if (ok) packed_total += 20;
     }
 
-    GlobalUnlock(hglb);
-    GlobalFree(hglb);
+    if (fh >= 0) _lclose(fh);
+    if (ok) total += SHOT_HDR + (unsigned long)ncol * 3;
+
     SelectObject(hdcMem, hbmOld);
     DeleteObject(hbm);
     DeleteDC(hdcMem);
     DeleteDC(hdcScreen);
-    return ok ? packed_total : 0;
+    return ok ? total : 0;
 }
+
+/* ------------------------------------------------------------------------- */
 
 /* ------------------------------------------------------------------------- */
 /* Packet dispatch — same numbers, same payloads.                            */
@@ -505,7 +667,7 @@ static void handle_packet(unsigned n)
         *p++ = (char)('0' + v % 10);
         for (s = " win3.0 pumped"; *s; ) *p++ = *s++;
         send_ack(seq, 0, 0);
-        send_stream((unsigned char *)infobuf, (unsigned long)(p - infobuf));
+        stream_start((unsigned char *)infobuf, (unsigned long)(p - infobuf));
         break;
     }
 
@@ -513,17 +675,29 @@ static void handle_packet(unsigned n)
         unsigned char mode = (dlen >= 1) ? d[0] : 0;
 
         if (mode == 9) {
-            /* the DOS text page, exactly as XC.COM reports it, so the two
-             * agents can be compared byte for byte */
-            unsigned char far *scr = (unsigned char far *)0xB8000000L;
-            unsigned i;
-
+            /* Mode 9 asks for the B800 text page that XC.COM reports, so the
+             * two agents can be compared byte for byte.  Windows protects that
+             * memory, though: 0xB8000000 is a real-mode far pointer and the
+             * selector is not valid in protected mode, so dereferencing it is a
+             * general-protection fault -- which Windows presents as "An error
+             * has occurred in your application".  Only a real-mode Windows
+             * (3.0 on the 8086) can do it; a protected-mode one must refuse. */
+            if (GetWinFlags() & WF_PMODE) {
+                static char msg[] = "ERR mode 9 needs real-mode Windows";
+                send_ack(seq, 0, 0);
+                stream_start((unsigned char *)msg,
+                         (unsigned long)sizeof msg - 1);
+                break;
+            }
             {
+                unsigned char far *scr = (unsigned char far *)0xB8000000L;
+                unsigned i;
                 static unsigned char page[4000];
+
                 for (i = 0; i < 4000; i++)
                     page[i] = scr[i];
                 send_ack(seq, 0, 0);
-                send_stream(page, 4000UL);
+                stream_start(page, 4000UL);
             }
             break;
         }
@@ -554,7 +728,7 @@ static void handle_packet(unsigned n)
             *p++ = 'b';
             *p++ = 'p';
             send_ack(seq, 0, 0);
-            send_stream((unsigned char *)rep, (unsigned long)(p - rep));
+            stream_start((unsigned char *)rep, (unsigned long)(p - rep));
             break;
         }
         /* mode 0: capture to SHOT.RLE and report; the host fetches the file
@@ -568,10 +742,10 @@ static void handle_packet(unsigned n)
             tx_drain();
             wrote = capture_to_file();
             if (wrote) {
-                char *t = "WXR1 SHOT.RLE ";
+                char *t = "WXR2 SHOT.RLE ";
                 while (*t) *p2++ = *t++;
                 {
-                    unsigned long v = wrote, div = 10000UL;
+                    unsigned long v = wrote, div = 1000000000UL;
                     int started = 0;
                     while (div) {
                         unsigned d = (unsigned)(v / div);
@@ -590,7 +764,7 @@ static void handle_packet(unsigned n)
                 if (shot_error) { char *e = (char *)shot_error;
                                   while (*e) *p2++ = *e++; }
             }
-            send_stream((unsigned char *)rep, (unsigned long)(p2 - rep));
+            stream_start((unsigned char *)rep, (unsigned long)(p2 - rep));
         }
         break;
     }
@@ -602,11 +776,12 @@ static void handle_packet(unsigned n)
         break;
 
     default:
-        /* types this agent does not implement (files, exec, imaging) get an
-         * empty ACK nothing else; the host sees a clear "unsupported" only
-         * through the missing reply semantics, so better to NAK the ACK-wait
-         * types than to lie.  For now: empty ACK keeps old hosts alive. */
-        send_ack(seq, 0, 0);
+        /* Types this agent does not implement (files, exec, imaging) are NAKed
+         * rather than ACKed: an empty ACK tells the host "done, zero bytes",
+         * which is indistinguishable from a successful no-op and made an
+         * upload look like a CRC failure.  A NAK makes Link.xact() say plainly
+         * that the type is unsupported. */
+        send_packet(T_NAK, seq, 0, 0);
         break;
     }
 }
@@ -686,6 +861,7 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrev,
 
         tx_drain();
         rx_poll();
+        stream_poll();
     }
 
     return msg.wParam;

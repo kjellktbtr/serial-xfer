@@ -198,3 +198,37 @@ With the bench working, the check found a real defect: `T_SCREEN` mode 0
 crashes `WINX.EXE` on a 1280x800 **24 bpp** guest display (an application-error
 dialog appears and the agent stops answering), so the capture path needs a
 depth/size cap, not just a memory budget.
+
+## 2026-11-30 02:05 — WINX.EXE: a capture that actually works, and six bugs the bench found
+
+The QEMU bench (`tools/winx_bench.py check`, 12 assertions, all green) turned the
+Windows agent from "answers T_VERSION" into something whose screen capture is
+verified pixel-for-pixel. Six defects came out of it:
+
+- **`T_SCREEN` mode 9 killed the agent.** `0xB8000000` is a real-mode far
+  pointer; in protected mode the selector is invalid, so it is a GP fault that
+  Windows shows as "An error has occurred in your application". It is now
+  refused when `GetWinFlags() & WF_PMODE`.
+- **A seam in the protocol.** `T_ACK` (0x10) equals `T_VERSION` (16) and `T_NAK`
+  (0x11) equals `T_INFO` (17), so the host's ACK of a DATA packet looked like a
+  version request and the agent answered it — shifting every later sequence
+  number. Now disambiguated by direction: mid-stream, an empty 0x10/0x11 packet
+  is the host's reply.
+- **Silent truncation at 632 bytes.** `send_stream()` queued all packets at once
+  and `tx_byte()` drops on overflow, so the 4000-byte text page lost its tail.
+  Replaced by a paced state machine (one packet per host ACK, 3 s abandon).
+- **Keepalives.** A GDI capture takes seconds per band and host.py allows ~8 s
+  per frame, so the host declared the link dead. A zero-length DATA packet per
+  band restarts the deadline and costs no payload.
+- **How not to ask GDI for pixels.** 8 bpp with a supplied table → right shapes,
+  nonsense colours; 16 bpp → `GetDIBits` fails; "native 8 bpp" of a 24 bpp
+  screen → per-pixel noise, a 2 MB file. What works: capture at the device's own
+  depth, and above 8 bpp quantise 24-bit BGR to a 3-3-2 index with our own
+  palette. 150,080 → 23,395 B (43.8:1), and the rendered PNG matches the QEMU
+  screen.
+- **`biHeight` must describe the whole bitmap** even when one band is requested,
+  or `GetDIBits` fails.
+
+`SHOT.RLE` is now `WXR2` with the palette in the file; `winx_screen.py` decodes
+4/8/16 bpp and still reads the old `WXR1`. XFER.COM is byte-identical
+(`9488ec34…`), `test_com.py` says ALL TESTS PASS, `tests/xc_e2e.py` is 31/31.

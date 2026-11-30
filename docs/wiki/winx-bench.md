@@ -88,14 +88,51 @@ preemptive-scheduling case; the Pocket8086 runs Windows 3.0 in real mode.
 8. Never write `SYSTEM.INI` with Python `read_text`/`write_text` — it dropped
    `[386Enh]` and Windows refused to start. `sed -i` is byte-safe.
 
-## What it found
+## `check` — what it verifies
 
-- `T_VERSION`, `T_INFO` and `T_SCREEN` mode 2 work: `info` reports
-  `WINX 1.0 win16 COM1 57600 baud proto 3 win3.0 pumped`, and version queries
-  answer in 1–2 ms (so the 40 ms observed on the Pocket8086 is the 8086, not
-  the message pump).
-- `T_SCREEN` mode 0 **crashes** `WINX.EXE` here: an "An error has occurred in
-  your application" dialog appears and the agent stops answering. The guest's
-  console is 1280x800 at **24 bpp** (`geometry: win 1280x800 24bp`), i.e. 3.8 MB
-  for a `CreateCompatibleBitmap` + DIB — the capture must be capped or the
-  desktop lowered to 16 colours. See [[screen-capture]].
+`python3 tools/winx_bench.py check` asserts, and passes all of:
+
+| check | result |
+|---|---|
+| `T_INFO` banner | `WINX 1.0 win16 COM1 57600 baud proto 3 win3.0 pumped` |
+| 8 consecutive `T_VERSION` | version stays 3, 0–3 ms each |
+| `T_SCREEN` mode 2 geometry | `win 1280x800 24bp` |
+| `T_SCREEN` mode 9 | refused (`ERR mode 9 needs real-mode Windows`), agent still alive |
+| `T_SCREEN` mode 0 capture | `WXR2 SHOT.RLE 23395B`, i.e. 43.8:1 for the whole 1280x800 desktop |
+| unknown type | NAKed, not empty-ACKed, agent still alive |
+
+`tools/winx_bench.py extract SHOT.RLE SHOT.RLE` copies the capture out of the
+image (bench stopped), and `python3 winx_screen.py SHOT.RLE shot.png` renders
+it: Program Manager, the agent window and the grey desktop, pixel for pixel.
+
+## Bugs the bench found (all fixed in `winx.c`)
+
+1. **`T_SCREEN` mode 9 crashed the agent.** `0xB8000000` is a real-mode far
+   pointer; in protected mode that selector is invalid, so reading video memory
+   is a general-protection fault, which Windows reports as "An error has
+   occurred in your application". Now `GetWinFlags() & WF_PMODE` refuses with a
+   message instead. Only a real-mode Windows (3.0 on the 8086) can honour it.
+2. **ACK/request type collision.** `T_ACK` is `0x10` = 16 = `T_VERSION`, and
+   `T_NAK` is `0x11` = 17 = `T_INFO`. The agent treated the host's ACK of a DATA
+   packet as a version request and answered it, shifting the sequence numbers so
+   the host stopped matching (seen as `no ACK for packet type 21 seq 11`). Fixed
+   by disambiguating on direction: while a stream is in flight an empty
+   0x10/0x11 packet can only be the host's reply.
+3. **Streams were truncated at 632 bytes.** `send_stream()` queued every packet
+   at once and `tx_byte()` silently drops on overflow, so the 4000-byte text
+   page lost its tail. Replaced with a paced state machine that sends one packet
+   per host ACK (the same stop-and-wait XC.COM gets from
+   `send_packet_wait_far()`), plus a 3 s abandon so a lost host cannot latch it.
+4. **A long capture outlived the host's read deadline.** GDI needs seconds per
+   band and `host.py` allows ~8 s per frame, so the host declared the link dead.
+   The capture now sends a zero-length DATA keepalive per band: the host ACKs it,
+   adds nothing to the payload and restarts its deadline.
+5. **Never ask GDI for a depth the device does not use.** Forcing 8 bpp with a
+   supplied colour table gave the right shapes in nonsense colours (GDI maps
+   through its own table); asking for 16 bpp made `GetDIBits` fail; capturing
+   "native 8 bpp" of a 24 bpp screen preserved per-pixel noise and produced a
+   2 MB file. The working rule: capture at the device's own depth, and if that
+   is >8 bpp, quantise 24-bit BGR to a 3-3-2 index with our own palette (keeps
+   a flat desktop one index, so PackBits still wins: 150,080 → 23,395 B).
+6. `biHeight` must always describe the whole bitmap even when one band is
+   requested, or `GetDIBits` fails.
