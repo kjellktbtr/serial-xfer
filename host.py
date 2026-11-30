@@ -584,6 +584,16 @@ class Link:
         """
         self.xact(T_REEXEC, new_name.encode("ascii")[:12])
 
+    # What T_LOAD's status byte means.  Status 2 is the interesting one: it is a
+    # property of the Windows, not of the request, and the two need different
+    # things from the operator.
+    TRAMP_STATUS = {
+        0: "loaded -- this block will run",
+        1: "the agent has no 512-byte block to spare",
+        2: "this Windows cannot run uploaded code (real mode can; "
+           "protected mode cannot)",
+    }
+
     def tramp_load(self, code: bytes) -> int:
         """Upload a trampoline block (machine code, <=512 B).  Returns status."""
         st = self.xact(T_LOAD, code)
@@ -1385,8 +1395,10 @@ def _cli(argv: list[str]) -> int:
                 print(f"block is {len(code)} B, limit is 512", file=sys.stderr)
                 return 2
             st = link.tramp_load(code)
-            print(f"loaded {len(code)} B, status {st}"
-                  f"{' (0 = ok)' if st == 0 else ''}")
+            why = Link.TRAMP_STATUS.get(st, f"unknown status {st}")
+            print(f"{len(code)} B: {why}")
+            # Status 2 is a fact about the machine, not a fault, so say so and
+            # do not pretend it is an error the caller can fix by retrying.
             return 0 if st == 0 else 1
         frames = link.tramp_call(args.frames)
         print(f"the block handled {frames} frame(s)")
