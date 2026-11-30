@@ -1190,6 +1190,21 @@ static void rec_release(rec_t *r)
     }
 }
 
+/* Is an upload in progress?  The status window asks, because this is the one
+ * kind of transfer that must keep the CPU to itself.  See the WM_TIMER code:
+ * it used to test only dl_active/ls_active, so during an UPLOAD -- the case
+ * where the host is pushing bytes at us -- the once-a-second WINX.DAT write and
+ * the GDI repaint both still ran. */
+static int upload_active(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_REC; i++)
+        if (recs[i].used)
+            return 1;
+    return 0;
+}
+
 /* PATH RESOLUTION
  * ---------------
  * The host sends the path it was given, which is usually relative ("README.TXT").
@@ -2354,10 +2369,35 @@ static void status_paint(HWND hWnd)
 {
     PAINTSTRUCT ps;
     HDC         hdc = BeginPaint(hWnd, &ps);
+
     RECT        rc;
     char *line = paint_line;
     TEXTMETRIC  tm;
     int         y, lh, i;
+
+    /* WHILE AN UPLOAD IS RUNNING, PAINT ONE SHORT LINE AND NOTHING ELSE.
+     *
+     * The host is stop-and-wait: it sends one frame and blocks until we ACK, so
+     * there is never a backlog to drain -- at 9600 the 16550 needs only ~15 ms
+     * of slack, which stop-and-wait supplies.  What breaks it is the agent
+     * being away from the UART for longer than that DURING an exchange, and a
+     * window repaint on an 8086 is exactly that: seven lines of measured text,
+     * FillRect and a progress bar take tens of milliseconds.
+     *
+     * WM_TIMER no longer invalidates during a transfer (it used to test only
+     * dl_active/ls_active, so it ignored uploads), but WM_PAINT can still
+     * arrive: the client area was invalidated when the transfer started, and
+     * Windows does not drop a pending paint -- it delivers it at the next
+     * PeekMessage.  So keep the window alive but cheap. */
+    if (dl_active || ls_active || upload_active()) {
+        static char busy_line[] = "transfer in progress";
+
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(0, 0, 0));
+        TextOut(hdc, 8, 6, busy_line, (int)sizeof busy_line - 1);
+        EndPaint(hWnd, &ps);
+        return;
+    }
 
     GetClientRect(hWnd, &rc);
 
@@ -2435,7 +2475,8 @@ WINX_WNDPROC StatusProc(HWND hWnd, unsigned msg,
          * this file once a second for the whole transfer.  So the file is
          * skipped while an upload/download/listing is running and refreshed as
          * soon as it finishes. */
-        int fh = (dl_active || ls_active) ? -1 : _lcreat("WINX.DAT", 0);
+        int busy = (dl_active || ls_active || upload_active());
+        int fh = busy ? -1 : _lcreat("WINX.DAT", 0);
         if (fh >= 0) {
             char line[STATUS_LINE_MAX];
             int  i;
@@ -2451,7 +2492,7 @@ WINX_WNDPROC StatusProc(HWND hWnd, unsigned msg,
          * the WINX.DAT write above: GDI text drawing on an 8086 takes far
          * longer than the 16-byte UART FIFO can hold, and the receive side then
          * overruns.  The window is refreshed the moment the transfer ends. */
-        if (v_hwnd && !dl_active && !ls_active)
+        if (v_hwnd && !busy)
             InvalidateRect(hWnd, 0, FALSE);
         return 0;
     }
