@@ -610,3 +610,89 @@ positional path could not.  `test_com.py` PASS, `winx32_wine.py check` 24/24.
 `T_OPEN` itself remains slow enough on this machine to lose frames even with
 20 ms of pacing, so the ordinary upload path is not reliable there yet.  See
 `improvements.md`.
+
+## 2026-11-30 23:48 — Both ideas implemented: T_REEXEC (self-replacement) and the trampoline
+
+### T_REEXEC (27) — the agent replaces itself
+
+The running EXE cannot be overwritten from outside, and once the agent quits
+nothing restarts it, so every WINX change used to cost a human at the machine.
+
+Three designs were tried. Each rejected one was rejected by **measurement**, not
+by reasoning, and the measurements are worth keeping:
+
+1. *Quit, and let a batch rename and relaunch.*  Two assumptions, both tested:
+   - "a `WinExec`'d batch does not outlive its parent" — **false**.  A heartbeat
+     batch kept appending to `BEAT.LOG` after `T_QUIT`; 14,394 lines survived
+     (read back from the guest image).
+   - "the batch can relaunch a Win16 app" — **false, and fatal**.  From a DOS box
+     inside Windows, `WINXTEST.EXE` prints `This is a Windows 16-bit executable`
+     (the NE DOS stub) and `WIN WINXTEST.EXE` prints `You are already running
+     Enhanced mode Windows.`  Neither can start a Win16 app, so this design can
+     never work.
+2. *Same, but the agent also writes the batch differently.*  Two real bugs found
+   on the way — the rename line was missing its `REN` keyword (so `WINX.EXE` was
+   deleted and never replaced, leaving the machine with no agent at all), and
+   `SET /A` was used to bound the retry loop, which DOS 6.22's `COMMAND.COM` does
+   not have.  Both moot now.
+3. **Shipped: the agent `WinExec`s the new file, waits 1.5 s while still
+   servicing the UART, then quits.**  A Windows API is the only thing that can
+   start a Win16 application, which means it must happen before we go.
+
+It deliberately does **not** rename: neither file can be renamed while it is the
+running image, and the window between quitting and renaming has nobody to do it.
+So the old EXE stays on disk and the new one is what runs — check the build stamp,
+not the filename. And it does **not** quit if `WinExec` fails, because an agent
+that quits without a successor needs a human.
+
+Verified on the WfWg 3.11 bench: 24,904 B uploaded as `WNXNEW.EXE`, `T_REEXEC`,
+and 8 s later the screen shows a **fresh** window (`Up 0:00:14`, `Packets in 0`).
+
+### The trampoline (28/29) — works on real mode only, and that is the honest result
+
+`T_LOAD` uploads up to 512 bytes of machine code; `T_CALL` far-calls offset 0.
+Built to attack the real weakness: a Win16 agent only reads the UART when Windows
+schedules it.
+
+On protected mode it **cannot work**, and finding out why took two faults that
+each moved one instruction:
+
+| Attempt | Result |
+|---|---|
+| far-call the heap block's data selector | `#GP ... at 0001:15B3` — the `mov es,si` that loads it |
+| far-call an `AllocDStoCSAlias()` code alias | `#GP ... at 0001:15B7` — the far `call` itself |
+
+Windows will not transfer control into memory it did not load as an executable
+segment, and Win16 has no API that changes that. So on protected mode (and on
+Win32) `T_LOAD` answers **status 2**, "this Windows cannot run uploaded code",
+instead of faulting — a fault kills the agent and needs a human. `T_INFO`'s caps
+line advertises `,28-29` only where the feature is usable.
+
+On real mode (Windows 3.0 on the 8086 — the machine this is for) segments carry
+no protection and the same call is simply correct. That path is **not yet
+measured**; `rxone.asm` (59 B, polls one COBS frame) is the first experiment.
+
+Two convention bugs worth recording, both silent:
+
+- The first `parm` list put `max_frames` first, so it landed in `AX` — the entry
+  *offset* — and the block was entered at offset 1, past its `push bp`.
+- The block was given `ES:BX = agent DGROUP:counter` to write its result into,
+  which assumed ES was a data selector; that stopped being true the moment the
+  entry selector became a code alias. It returns in `AX` now.
+
+### A third bug, found while testing: a receive re-entrancy fault
+
+A "pump the UART between DATA packets" optimisation was added and had to be
+removed. `pk` is the decoded-packet buffer and the T_DATA handler is still
+reading `d`/`dlen` out of it; pumping calls `dispatch_frame()` →
+`cobs_decode(..., pk)`, so the handler continues with a *different* packet.
+Measured on the bench: the next frame was processed with the wrong crc/length,
+the upload never acknowledged, and `host.py` retried `T_OPEN` until it timed out.
+The receive path is not re-entrant and making it so needs a packet queue.
+
+Also fixed: `host.py reexec` waited for the new agent on transports it never
+closed, so on a Unix-socket bench (backlog of one) the *second* attempt could not
+connect — a working hand-over looked dead.
+
+Verified: `winx_bench.py check` 24/24, `winx32_wine.py check` 24/24, `test_com.py`
+PASS, `xc_e2e.py` 31/0, trampoline refusal 3/3, hand-over PASS.

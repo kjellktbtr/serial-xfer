@@ -252,3 +252,37 @@ Feasibility, concretely for this machine:
       A block running inside Windows 3.0 real mode is still pre-empted by
       Windows' own timer, so the tight loop must be short enough to finish
       inside one scheduler slice (~55 ms) -- one frame at 9600 takes 13 ms.
+
+## T_REEXEC and the trampoline: what is still unproven
+
+- [x] Self-replacement (`T_REEXEC`, 27): agent `WinExec`s the new build, waits,
+      then quits.  PASS on the WfWg 3.11 bench (fresh window, `Packets in 0`).
+- [x] Trampoline (`T_LOAD`/`T_CALL`, 28/29): refuses cleanly (status 2) on
+      protected mode instead of faulting, and the agent survives the refusal.
+- [ ] **Neither has been tried on the Pocket8086.**  That is the machine both
+      were written for.  `WinExec` is the specific risk: one of the two paths
+      that have wedged this agent on real-mode 3.0 was a `WinExec`'d batch.
+      Do the first `T_REEXEC` with the machine powered on and a human nearby.
+- [ ] The trampoline has never actually run.  `rxone.asm` (59 B) is the first
+      experiment and the idea stands or falls on it: if a tight poll loop does
+      not read a frame the polling path loses, drop the feature rather than
+      extend it.
+- [ ] `T_CALL` has no watchdog — it cannot have one on an 8086 — so a bad block
+      costs a power cycle.  Only ship blocks that are bounded.
+- [ ] `T_REEXEC` leaves the old EXE on disk under its old name, so `WINX.EXE`
+      can be stale while `NEW.EXE` is live.  A rotation scheme would need a
+      rename between "quit" and "start", which nothing can do.  The build stamp
+      in the window title / `host.py info` is the truth.
+- [ ] `reexec` waits 1.5 s for the new task to reach `port_open` before quitting.
+      That was chosen, not measured — two agents polling one UART steal each
+      other's bytes, so it is worth finding the real margin.
+
+## The receive path is not re-entrant (and must not be made so by accident)
+
+`pk` is one buffer: the decoded packet under handling, and the target of every
+`cobs_decode()` in `dispatch_frame()`.  Anything that pumps the UART from inside
+a handler corrupts the packet that handler is reading — measured as an upload
+that never acknowledged while `host.py` retried `T_OPEN` until it timed out.
+
+- [ ] If reading between frames ever matters again, add a small packet QUEUE
+      (one slot to receive into, one for the handler), not a re-entrant poll.

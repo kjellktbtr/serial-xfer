@@ -43,3 +43,6 @@ Append-only.  One line per operation.  Format: `YYYY-MM-DD — <verb> <page>: <b
 2026-11-30 — update index.md (new page); PROTOCOL.md gains a WINX.EXE capabilities section; README agent table + mount recipe; winx-two-builds.md and winx-bench.md refreshed
 - 2026-11-30 — winx-two-builds.md: new section on the Win16 DGROUP limit, the `Memory size:` check, and the near-vs-far parameter trap that cost the first attempt.
 - 2026-11-30 — winx-two-builds.md: DGROUP limit section (earlier today); no new page for T_SETTIME yet.
+- 2026-11-30 — winx-reexec.md: new page (T_REEXEC, the three designs, the measured WIN-vs-bare launch results, no-rename rule).
+- 2026-11-30 — winx-trampoline.md: new page (T_LOAD/T_CALL, calling convention, the two #GP faults, real-mode-only status).
+- 2026-11-30 — index.md: listed both new pages.

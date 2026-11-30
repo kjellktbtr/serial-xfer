@@ -1,11 +1,11 @@
-serial-xfer XC.COM e2e — 2026-11-30 18:43
+serial-xfer XC.COM e2e — 2026-11-30 23:47
 agent: /home/kjell/git/serial-xfer/XC.COM (17000 bytes)
 emulator: dosbox-x, cputype=8086_prefetch, COM1 nullmodem tcp
 
 PASS  agent speaks protocol v2 or newer  (got 3)
 PASS  info banner mentions XC and a protocol version  (XC 1.0 COM1 9600 baud proto 3 DOS 5.0 rc=fg)
 PASS  upload + whole-file CRC-32  (5000 of 5000 bytes)
-PASS  download round-trip is byte-identical  (crc 7a627fcd vs 7a627fcd)
+PASS  download round-trip is byte-identical  (crc 683925fa vs 683925fa)
 PASS  dir lists uploaded files  (., .., SRC, A_README.TXT, BIN.DAT, README.TXT, XC.COM, XFER.COM)
 PASS  dir carries dates
 PASS  subdirectory listing  (., .., BIN.DAT)

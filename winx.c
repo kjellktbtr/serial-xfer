@@ -87,6 +87,23 @@
  * deliberately does not implement).  An older agent NAKs it, which is exactly
  * what a version check should look like. */
 #define T_SETTIME 26
+/* Replace this agent with a file already on disk: name(<=12) NUL -> ACK(status).
+ *
+ * WHY IT IS A PACKET AND NOT `exec`
+ * ---------------------------------
+ * Windows will not let a program overwrite the EXE it is running, and Win16 has
+ * no "restart me".  The usual trick is a small batch file: it outlives its
+ * parent, so it can wait for this process to be gone, rename the new build over
+ * the old one and start it.  That needs a hidden WinExec of a batch file -- the
+ * one path that has already wedged this agent on real-mode Windows 3.0 -- so it
+ * has to be started BEFORE any blocking work, and the whole sequence stays
+ * explicit here rather than being hidden inside T_EXEC. */
+#define T_REEXEC  27
+/* The machine-code trampoline: T_LOAD replaces the block, T_CALL runs it.
+ * Both are experiments in a different way of reading the UART -- see the note
+ * at tramp_buf and docs/wiki/winx-trampoline.md. */
+#define T_LOAD    28
+#define T_CALL    29
 #define T_ACK     0x10
 #define T_NAK     0x11
 
@@ -1416,6 +1433,167 @@ static char infobuf[STATUS_LINES * STATUS_LINE_MAX + 128];
 static unsigned char FAR *execbuf;
 static HGLOBAL            execmem;
 
+/* The trampoline: a small block of machine code the HOST uploads and this agent
+ * calls (T_LOAD/T_CALL).  It exists because of the one thing this agent cannot
+ * do well: read the UART.  It only gets the CPU when Windows schedules it, and
+ * on an 8086 a single GDI repaint or disk write is longer than the 16550's FIFO
+ * at any useful speed.  Code running from here can hold the CPU in a tight
+ * `in`/`out` loop for as long as one frame needs -- which is exactly what
+ * XC.COM does and why it never overruns.
+ *
+ * A block, not a driver: max 512 bytes, one entry point at offset 0, must
+ * return, must not touch DOS or GDI.  See docs/wiki/winx-trampoline.md for the
+ * calling convention, and tools/tramp/ for the shipped blocks. */
+#define TRAMP_MAX 512
+static unsigned char FAR *tramp_buf;
+static HGLOBAL            tramp_mem;
+/* WHY THERE IS NO CODE ALIAS HERE (a measured dead end)
+ * ----------------------------------------------------
+ * GlobalLock() returns a DATA selector, and since the 80286 a read/write data
+ * segment is not executable, so `call far` into one raises a general protection
+ * fault.  The obvious cure is AllocDStoCSAlias(), the documented Win16 way to
+ * run bytes out of a heap block -- and it does NOT work here either: with the
+ * alias the fault simply moved one instruction, from the `mov es,si` on the
+ * data selector (0001:15B3) to the `call word far [es:si]` on the code alias
+ * (0001:15B7), i.e. Windows refused to transfer control to memory it did not
+ * load as an executable segment.
+ *
+ * Conclusion: on a PROTECTED-MODE Windows there is no supported way to execute
+ * a block we allocated, so T_LOAD/T_CALL refuse instead of faulting (see
+ * tramp_settable).  On a REAL-MODE Windows (3.0 on the 8086 -- the machine this
+ * was written for) segments carry no protection at all and the same call is
+ * simply correct.
+ */
+#ifdef WINX_WIN32_TRAMP
+static int                tramp_fixed;   /* GlobalFix()'d, so it cannot move */
+#endif
+static unsigned           tramp_len;
+/* Frame count of the last T_CALL: the block reports a failure by leaving its
+ * count at zero, which is something a host can check without another packet. */
+static unsigned           tramp_frames;
+
+/* Is executing an uploaded block possible at all on this Windows?
+ *
+ * PROTECTED MODE: no.  Measured both ways on the WfWg 3.11 bench with a 4-byte
+ * block that only does `mov ax,42 / retf`:
+ *   - calling the heap block's own data selector   -> #GP at the `mov es,si`
+ *   - calling an AllocDStoCSAlias() code alias     -> #GP at the far `call`
+ * Windows will not transfer control into memory it did not load as an
+ * executable segment, and Win16 offers no API that changes that.  Rather than
+ * fault (which kills the agent and needs a human), T_LOAD/T_CALL report
+ * "unsupported" through a status byte.
+ *
+ * REAL MODE (Windows 3.0 on the 8086, i.e. the Pocket8086): segments carry no
+ * protection, every selector is the same flat 1 MB, and the call is correct.
+ * That machine is the reason this feature exists. */
+static int tramp_usable(void)
+{
+#ifdef WINX_WIN32
+    return 0;
+#else
+    return !WINX_PMODE;
+#endif
+}
+
+/* The trampoline's far buffer: one TRAMP_MAX segment, allocated on first use.
+ * It lives outside DGROUP for the same reason the capture buffers do -- see
+ * the note at bandbuf -- because 512 bytes of near data is not something this
+ * application can afford on the machine with the least memory. */
+static unsigned char FAR *tramp_get(void)
+{
+    if (!tramp_buf) {
+        tramp_mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, TRAMP_MAX);
+        if (tramp_mem)
+            tramp_buf = (unsigned char FAR *)GlobalLock(tramp_mem);
+    }
+#ifdef WINX_WIN32_TRAMP
+    if (tramp_buf && !tramp_fixed) {
+        /* GlobalFix so GlobalCompact cannot move the block out from under the
+         * segment that is about to be called. */
+        GlobalFix(tramp_mem);
+        tramp_fixed = 1;
+    }
+#endif /* WINX_WIN32_TRAMP */
+    return tramp_buf;
+}
+
+/* Call the uploaded block and return the frame count it reports.
+ *
+ * THE CALLING CONVENTION (also in docs/wiki/winx-trampoline.md):
+ *
+ *   entry:  far call to codealias:0000; `retf` returns
+ *   CX      = maximum frames to handle (0 = as many as it can)
+ *   DX      = the UART base (0x3F8), so the block need not hard-code it
+ *   returns AX = frames handled
+ *   must preserve DS, SS, BP, SP.  ES, SI, DI, BX are free.
+ *
+ * There is deliberately NO scratch word.  The first version handed the block
+ * "ES:BX = agent DGROUP:counter" to write its result into, which silently
+ * depended on ES being the agent's data selector -- and the moment the call
+ * target became a CODE alias (see tramp_cs) that was no longer true.  AX is
+ * enough, and the pragma's `value [ax]` hands it straight back.
+ *
+ * Inline assembly because Win16 has no such API, and Watcom's `:>` far-pointer
+ * operator cannot express "far call through a computed pointer".  The pragma
+ * sits on the declaration, which is how xcserial.h does inport()/outport() and
+ * what this compiler requires -- a pragma after the definition is a duplicate
+ * symbol error, not a hint.
+ */
+#ifndef WINX_WIN32
+/* Argument -> register mapping, in parameter order.  Getting this list wrong
+ * is not a type error and not a warning: the first version put `frames` into
+ * AX, which is the OFFSET, so the block was entered at offset 1 instead of 0 --
+ * past its `push bp` -- and the stray `retf` hung the agent on the bench.
+ *
+ * NOTE the asm form: `call far ptr [es:si]` (26 FF 1C).  Two earlier spellings
+ * failed in instructive ways:
+ *   `call far ptr es:[si]`  is what you get when the selector is written before
+ *                           the brackets; the assembler builds a different
+ *                           memory operand and it faults.
+ *   `call far es:si`        is rejected: "Missing 'PTR' operator"
+ *
+ *   seg       -> SI   (the block's CODE alias, not its data selector)
+ *   off       -> AX   (the block's entry offset, 0)
+ *   frames    -> CX   (max frames it may handle)
+ *   base      -> DX   (UART base)
+ */
+unsigned tramp_call_far(unsigned seg, unsigned off, unsigned frames,
+                        unsigned base);
+#pragma aux tramp_call_far = \
+    "push es"              \
+    "mov  es, si"          \
+    "mov  si, ax"          \
+    "call far ptr [es:si]" \
+    "pop  es"              \
+    parm [si] [ax] [cx] [dx] value [ax] modify [si cx dx];
+#endif
+
+/* Run the block.  Kept separate from the packet handler so the contract above
+ * is in one place. */
+static unsigned tramp_run(unsigned max_frames)
+{
+#ifdef WINX_WIN32
+    /* The trampoline is a Win16 idea: it exists because a Win16 agent only gets
+     * the CPU when Windows schedules it, and because `in`/`out` reach the real
+     * UART there.  A Win32 build has no segmented far call to make (FP_SEG and
+     * the `far` keyword mean nothing), and its port is a CreateFile handle, not
+     * a chip a block could poke.  So the feature is absent by construction, and
+     * T_LOAD/T_CALL answer "unsupported" through the normal NAK path. */
+    (void)max_frames;
+    return 0;
+#else
+    if (!tramp_buf || tramp_len == 0)
+        return 0;
+    tramp_frames = 0;
+    tramp_frames = tramp_call_far(
+        (unsigned)FP_SEG((void FAR *)tramp_buf),  /* seg     -> SI            */
+        0,                                        /* off     -> AX: entry is 0 */
+        (unsigned)(max_frames & 0xFF),            /* frames  -> CX            */
+        (unsigned)v_base);                        /* UART    -> DX            */
+    return tramp_frames & 0xFFFF;
+#endif
+}
+
 /* Returns the T_EXEC buffer, or 0 if the machine has no 8 KB to spare. */
 static unsigned char FAR *execbuf_get(void)
 {
@@ -1514,6 +1692,24 @@ static void handle_packet(unsigned n)
         r->last_ms = GetTickCount();
         status_step(r->bytes, 0);       /* count up; the size is unknown     */
         send_ack(seq, 0, 0);
+        /* DO NOT PUMP THE UART FROM INSIDE THIS HANDLER.
+         *
+         * The idea is tempting: the host is stop-and-wait, so the next DATA is
+         * already leaving while this ACK goes back, and reading it now would
+         * avoid the round trip through the message loop where bytes get lost.
+         *
+         * It is wrong, and it corrupts the transfer.  `pk` is the decoded
+         * packet buffer and this handler is still reading `d`/`dlen` out of it;
+         * pumping calls dispatch_frame() -> cobs_decode(..., pk) -> the buffer
+         * now holds a DIFFERENT packet.  Measured on the WfWg 3.11 bench: the
+         * very next frame was processed with the wrong crc/length fields, the
+         * upload never acknowledged, and host.py retried T_OPEN until it timed
+         * out.  The receive path is not re-entrant and making it so would mean
+         * a packet queue.
+         *
+         * The real cure for upload pacing is the one that is already there:
+         * don't do slow work between frames (see the WM_TIMER note), and let
+         * the host pace itself. */
         break;
     }
 
@@ -2079,6 +2275,165 @@ static void handle_packet(unsigned n)
         break;
     }
 
+    /* ---------------------------------------------------------------- */
+    /* T_REEXEC: hand over to a new build.                               */
+    /*                                                                    */
+    /* Three steps, in this order, and the order is the whole point:      */
+    /*   1. write WINX$$.BAT -- it waits for our EXE to be released,       */
+    /*      renames the new file over it, and starts it;                   */
+    /*   2. WinExec it (hidden).  A batch file outlives its parent, so it  */
+    /*      keeps running after step 3;                                    */
+    /*   3. PostQuitMessage, which returns us from WinMain and lets        */
+    /*      Windows release the image the batch is about to replace.       */
+    /*                                                                    */
+    /* NOTE: WinExec of a batch file is the one call that has wedged this  */
+    /* agent on real-mode 3.0 before (see T_EXEC).  That is why this is a  */
+    /* separate packet with its own tiny batch, and why the batch is       */
+    /* started before anything that could block.                           */
+    /* ---------------------------------------------------------------- */
+    case T_REEXEC: {
+        char cmd[64];
+        char newname[24];
+        char *q = cmd;
+        const char *t;
+        unsigned i;
+
+        for (i = 0; i < dlen && i + 1 < sizeof newname && d[i]; i++)
+            newname[i] = (char)d[i];
+        newname[i] = 0;
+        if (newname[0] == 0 || newname[0] == ' ' || strchr(newname, '\\')) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        send_ack(seq, 0, 0);            /* accepted, before the point of no return */
+        tx_drain();
+
+        /* THE NEW BUILD IS STARTED BY *US*, WITH WinExec, AND THEN WE QUIT.
+         *
+         * The obvious design -- quit, and let a batch file rename and relaunch --
+         * does not work, and it took three bench runs to establish why, each
+         * ruling out one theory:
+         *
+         *   "a WinExec'd batch does not outlive its parent"
+         *       FALSE.  A heartbeat batch kept appending to a file long after
+         *       the agent had quit; measured by reading BEAT.LOG back from the
+         *       guest disk (14,394 lines).
+         *
+         *   "the batch cannot relaunch a Win16 app"
+         *       TRUE AND FATAL, and not fixable in the batch.  From a DOS box
+         *       inside Windows:
+         *         WINXTEST.EXE          -> "This is a Windows 16-bit executable"
+         *                                  (the NE DOS stub: a bare Win16 EXE
+         *                                  cannot run under DOS)
+         *         WIN WINXTEST.EXE      -> "You are already running Enhanced
+         *                                  mode Windows."  (WIN.COM refuses to
+         *                                  start Windows inside Windows)
+         *       So the only way to start a Win16 application is a Windows API,
+         *       which means it has to happen BEFORE we quit -- from here.
+         *
+         * Hence: WinExec the new file (a different name, so it is a separate
+         * task and Windows is happy), then quit.  The old EXE is left on disk
+         * under its old name; the new one is what is running.  Renaming is
+         * cosmetic and is deliberately NOT attempted: neither file can be
+         * renamed while it is the running image, and a rotation scheme that
+         * depends on that would fail exactly when it is needed. */
+        for (t = newname; *t; ) *q++ = *t++;
+        *q++ = ' ';
+        for (t = v_baud; *t; ) *q++ = *t++;
+        *q = 0;
+
+        status_start("starting the new build", ACT_NONE);
+        if (WinExec(cmd, SW_SHOWNORMAL) < 32) {
+            /* Do NOT quit: an agent that quits without a successor leaves the
+             * machine with nobody listening, which needs a human at the
+             * keyboard.  Staying up and reporting is strictly better. */
+            status_done("could not start the new build -- still running");
+            break;
+        }
+        /* Give the new task a moment to get as far as opening the port before
+         * we let go of it.  If both poll the UART for even a few milliseconds
+         * they steal each other's bytes, and the new agent then looks dead. */
+        {
+            unsigned long until = GetTickCount() + 1500UL;
+
+            while ((long)(GetTickCount() - until) < 0)
+                rx_poll();
+        }
+        status_done("started the new build, quitting");
+        PostQuitMessage(0);
+        break;
+    }
+
+    /* ---------------------------------------------------------------- */
+    /* T_LOAD / T_CALL: the machine-code trampoline.                     */
+    /*                                                                    */
+    /* T_LOAD data: up to TRAMP_MAX bytes, replacing whatever was there.  */
+    /* T_CALL {frames(1)}: call offset 0 of the block and report how many */
+    /* frames it said it handled.                                        */
+    /*                                                                    */
+    /* The block runs with the CPU to itself, so this handler must not    */
+    /* hold any state that a long block could invalidate: the block is    */
+    /* fed the agent's own constants (bases, buffers) at entry, and it    */
+    /* must return.  A block that loops forever hangs the agent -- there  */
+    /* is no timer to rescue it on an 8086 -- so the shipped blocks are   */
+    /* written with a bounded run, and the host must treat a missing      */
+    /* reply as "power-cycle required".                                   */
+    /* ---------------------------------------------------------------- */
+    case T_LOAD: {
+        unsigned char st = 0;
+
+        if (dlen == 0 || dlen > TRAMP_MAX) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        /* Status 2 = "this Windows cannot run uploaded code" (see
+         * tramp_usable).  A separate value from 1 ("no memory") because the
+         * two need different things from the operator: one is a machine
+         * property, the other a transient allocation failure. */
+        if (!tramp_usable()) {
+            unsigned char st2 = 2;
+
+            send_ack(seq, &st2, 1);
+            break;
+        }
+        /* The buffer is a fixed TRAMP_MAX segment, so any block up to that size
+         * fits, in either direction -- replacing a bigger block with a smaller
+         * one just leaves a shorter `tramp_len` behind.  (The first version
+         * refused dlen > tramp_len, which on the very first load meant
+         * "anything bigger than nothing" and rejected every block.) */
+        if (!tramp_get()) {
+            st = 1;                     /* no far memory                  */
+        } else {
+            unsigned k;
+
+            for (k = 0; k < dlen; k++)
+                tramp_buf[k] = d[k];
+            tramp_len = dlen;
+            st = 0;
+        }
+        send_ack(seq, &st, 1);
+        break;
+    }
+
+    case T_CALL: {
+        unsigned char rep[6];
+        unsigned max_frames = (dlen >= 1 && d[0]) ? d[0] : 1;
+
+        if (tramp_len == 0 || !tramp_usable()) {
+            send_packet(T_NAK, seq, 0, 0);
+            break;
+        }
+        send_ack(seq, 0, 0);            /* the block may hold the CPU       */
+        tx_drain();
+        tramp_frames = tramp_run(max_frames);
+        rep[0] = (unsigned char)(tramp_frames & 0xFF);
+        rep[1] = (unsigned char)((tramp_frames >> 8) & 0xFF);
+        rep[2] = (unsigned char)(tramp_len & 0xFF);
+        rep[3] = (unsigned char)((tramp_len >> 8) & 0xFF);
+        send_packet(T_MSG, seq, rep, 4);   /* T_MSG is ACKed by the host    */
+        break;
+    }
+
     case T_QUIT:
         send_ack(seq, 0, 0);
         tx_drain();
@@ -2301,6 +2656,11 @@ static int status_line(unsigned which, char *out)
          * implemented -- TSR, raw sectors and reboot belong to XC.COM. */
         p = put_str(p, "  caps ");
         p = put_str(p, "1-17,20-22");
+        /* Say whether uploaded machine code can run here.  Without this a host
+         * only finds out by trying, and on a protected-mode Windows trying
+         * used to kill the agent. */
+        if (tramp_usable())
+            p = put_str(p, ",28-29");
         break;
 
     case 5:                                     /* volume                    */

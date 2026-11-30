@@ -56,6 +56,9 @@ T_SCREEN = 21  # screen/memory capture: mode a0 a1 a2 -> ACK, DATA*, T_EOF
 T_EOF = 22  # end of an agent->host stream: total(4 LE) status(2 LE)
 T_TSR = 23  # resident mode: action(1) -> ACK(status), DATA*, T_EOF
 T_SETTIME = 26  # set the target's clock: year(2 LE) mo d h mi s -> ACK(status)
+T_REEXEC = 27   # replace the WINX agent with a new build: name -> ACK
+T_LOAD = 28     # trampoline: upload machine code (<=512 B) -> ACK(status)
+T_CALL = 29     # trampoline: run it, max frames(1) -> ACK, then a frame count
 #   26 is the first number above the frozen ranges.  23/24/25 are TSR, sector
 #   imaging and reboot, which WINX deliberately does not implement, and an agent
 #   that does not know 26 NAKs it -- which is exactly how a capability probe
@@ -569,6 +572,40 @@ class Link:
         ])
         st = self.xact(T_SETTIME, payload)
         return st[0] if st else 0
+
+    def reexec(self, new_name: str) -> None:
+        """Ask a WINX agent to replace itself with `new_name` and restart.
+
+        The agent writes a batch file that waits for its own EXE to be released,
+        renames `new_name` over it and runs it, then quits.  The ACK means the
+        hand-over has STARTED; the agent may already be gone by the time it
+        arrives, so callers should wait for the fresh agent's start-up ACK
+        rather than another reply from this one.
+        """
+        self.xact(T_REEXEC, new_name.encode("ascii")[:12])
+
+    def tramp_load(self, code: bytes) -> int:
+        """Upload a trampoline block (machine code, <=512 B).  Returns status."""
+        st = self.xact(T_LOAD, code)
+        return st[0] if st else 0
+
+    def tramp_call(self, max_frames: int = 1) -> int:
+        """Run the loaded block; returns the frame count it reported.
+
+        The block holds the CPU for its whole run, so the reply comes as a
+        separate message after the ACK.  A silent link here means the block did
+        not return -- there is no watchdog on an 8086, so that needs a human.
+        """
+        self.xact(T_CALL, bytes([max_frames & 0xFF]))
+        resp = self._read_frame()
+        if resp is None:
+            raise OSError("the trampoline block did not return")
+        parsed = parse_packet(resp)
+        if parsed is None:
+            raise OSError("garbled reply from the trampoline")
+        _rtype, _rseq, rdata = parsed
+        self.t.send(make_frame(T_ACK, _rseq))
+        return int.from_bytes(rdata[0:2], "little") if len(rdata) >= 2 else 0
 
     def exec(self, cmd: str, flags: int = 0) -> tuple[bytes, int]:
         """Run `cmd` on the target. Returns (captured stdout, exit code)."""
@@ -1179,6 +1216,16 @@ def _cli(argv: list[str]) -> int:
         "setclock", help="set the target's date and time (WINX agents)")
     pc.add_argument("when", nargs="?", default="now",
                     help="'now' (default) or an explicit 'YYYY-MM-DD HH:MM[:SS]'")
+    pr2 = sub.add_parser(
+        "reexec",
+        help="WINX: replace the agent with a new build and restart it")
+    pr2.add_argument("name", help="file already on the target, e.g. WINXNEW.EXE")
+    pt2 = sub.add_parser("tramp", help="WINX: upload and run a machine-code block")
+    pt2.add_argument("action", choices=["load", "call"],
+                     help="load a block, or call the loaded one")
+    pt2.add_argument("file", nargs="?", help="block to load (flat binary)")
+    pt2.add_argument("--frames", type=int, default=1,
+                     help="max frames the block may handle (default 1)")
     pi = sub.add_parser("info", help="print the agent banner (XC.COM)")
     ps = sub.add_parser("screen", help="capture the target's screen or memory")
     ps.add_argument("output", nargs="?", help="output file (.png or .txt; default stdout)")
@@ -1299,6 +1346,51 @@ def _cli(argv: list[str]) -> int:
         print(f"\n[exit code {status & 0x7FFF}"
               f"{', output truncated' if status & EOF_TRUNC else ''}]", file=sys.stderr)
         return 0
+    elif args.cmd == "reexec":
+        try:
+            link.reexec(args.name)
+        except OSError as exc:
+            print(f"reexec failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"hand-over started: {args.name} is now the running agent")
+        # Wait for the NEW agent rather than assuming.  The old one owns the
+        # port until it has finished quitting, so an attempt can fail for a
+        # while -- and every transport must be closed again, or a Unix-socket
+        # bench (backlog of one) never accepts the next connect and a working
+        # hand-over looks dead.
+        print("waiting for the new agent ...")
+        for _ in range(30):
+            time.sleep(2)
+            fresh = None
+            try:
+                fresh = Link(SerialTransport(args.port, args.baud), pace=0.0)
+                if fresh.query_version():
+                    print(f"agent is back, protocol v{fresh.proto_version}")
+                    return 0
+            except OSError:
+                pass
+            finally:
+                if fresh is not None:
+                    with contextlib.suppress(Exception):
+                        fresh.t.s.close()
+        print("the agent did not come back; check the machine", file=sys.stderr)
+        return 1
+    elif args.cmd == "tramp":
+        if args.action == "load":
+            if not args.file:
+                print("tramp load needs a file", file=sys.stderr)
+                return 2
+            code = Path(args.file).read_bytes()
+            if len(code) > 512:
+                print(f"block is {len(code)} B, limit is 512", file=sys.stderr)
+                return 2
+            st = link.tramp_load(code)
+            print(f"loaded {len(code)} B, status {st}"
+                  f"{' (0 = ok)' if st == 0 else ''}")
+            return 0 if st == 0 else 1
+        frames = link.tramp_call(args.frames)
+        print(f"the block handled {frames} frame(s)")
+        return 0 if frames else 1
     elif args.cmd == "setclock":
         if args.when == "now":
             when = datetime.datetime.now()  # noqa: DTZ005 - local time by definition

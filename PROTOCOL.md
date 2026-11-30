@@ -90,6 +90,31 @@ version query. `ACK`/`NAK` are the agent's replies.
 | PWRITE | ranged write                      | 14 | `offset`(4, LE) `name` `\0` `bytes` |
 | RAW    | print text on the DOS screen **verbatim** (no added CRLF) | 15 | `bytes` |
 | VERSION | query protocol version (v3)        | 16 | — |
+| SETTIME | set the target's clock (WINX, v3)  | 26 | `year`(2, LE) `month` `day` `hour` `minute` `second` |
+| REEXEC  | replace the WINX agent, hand over  | 27 | `name` (ASCIIZ, <=12, 8.3, no path) |
+| LOAD    | upload a machine-code block        | 28 | up to 512 raw bytes |
+| CALL    | run the loaded block               | 29 | `frames`(1) — max frames it may handle |
+
+Types 26-29 are beyond the frozen 1-16 range and **no agent is obliged to
+implement them**: one that does not NAKs the request, which is how a host is
+meant to detect the capability. `T_INFO`'s `caps ` line lists the usable ones.
+
+* **SETTIME** (26) — reply is a 1-byte status: bit 0 = date refused, bit 1 =
+  time refused, so 0 means both were stored. DOS validates, so `02-30` is
+  refused and nothing is written. The agent's own window shows the clock, so a
+  capture taken afterwards proves it took.
+* **REEXEC** (27) — reply is an empty ACK once the hand-over has *started*; the
+  agent then `WinExec`s `name` and quits, so the ACK may be the last thing it
+  ever sends. The new file must NOT be the running one, and it is deliberately
+  not renamed into place: see `docs/wiki/winx-reexec.md`.
+* **LOAD** (28) — reply is a 1-byte status: 0 ok, 1 no memory, **2 this Windows
+  cannot run uploaded code**. Status 2 exists because on protected mode
+  executing an allocated block is a general protection fault; the agent refuses
+  rather than faulting. Replaces any previously loaded block.
+* **CALL** (29) — ACKs, then runs the block with the CPU to itself and sends a
+  `T_MSG` carrying the frames handled (2 LE) and the block length (2 LE).
+  A silent reply means the block did not return; there is no watchdog, so that
+  needs the machine restarted by hand.
 
 ### Agent → host
 
